@@ -437,8 +437,8 @@ fun RoutineScreen(
             onGenerate = { prompt, targetMinutes, posture, engine ->
                 viewModel.generateAiRoutine(prompt, targetMinutes, posture, engine)
             },
-            onRefine = { editInstruction, posture ->
-                viewModel.refineAiRoutineWithChat(editInstruction, posture)
+            onRefine = { editInstruction, posture, engine ->
+                viewModel.refineAiRoutineWithChat(editInstruction, posture, engine)
             },
             onSavePlan = { plan ->
                 viewModel.saveGeneratedAiRoutine(plan) {

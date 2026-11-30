@@ -106,7 +106,7 @@ object HybridRoutineGenerator {
     private const val SECONDARY_CLOUD_MODEL = "gemini-3.8-flash"
     private const val TERTIARY_CLOUD_MODEL = "gemini-flash-latest"
     private const val CLOUD_AI_DEADLINE_MS = 18_000L
-    private const val ON_DEVICE_AI_DEADLINE_MS = 22_000L
+    private const val ON_DEVICE_AI_DEADLINE_MS = 28_000L
     private const val JSON_DELIMITER = "---JSON---"
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -153,7 +153,7 @@ object HybridRoutineGenerator {
         modelName = PRIMARY_CLOUD_MODEL,
         onDeviceConfig = OnDeviceConfig(
             mode = InferenceMode.ONLY_ON_DEVICE,
-            maxOutputTokens = 240,
+            maxOutputTokens = 256,
             temperature = 0.25f
         )
     )
@@ -670,19 +670,20 @@ object HybridRoutineGenerator {
     }
 
     /**
-     * Continuous Multi-Turn Cloud AI refinement: edits an existing [currentPlan] based on the user's
+     * Continuous Multi-Turn AI refinement: edits an existing [currentPlan] based on the user's
      * follow-up chat instruction while streaming live coaching thoughts.
+     * Supports On-Device TPU (Gemini Nano, 100% offline), Cloud Gemini, or Auto (TPU -> Cloud).
      */
     @OptIn(PublicPreviewAPI::class)
-    suspend fun refineRoutineWithCloudChat(
+    suspend fun refineRoutineWithChat(
         context: Context,
         currentPlan: GeneratedRoutinePlan,
         editInstruction: String,
         chatHistory: List<AiChatTurn>,
         posturePreference: PosturePreference = PosturePreference.ANY,
+        enginePreference: AiEnginePreference = AiEnginePreference.AUTO,
         onStreamingThought: (String) -> Unit = {}
     ): GeneratedRoutinePlan? = withContext(Dispatchers.IO) {
-        if (!hasValidatedInternet(context)) return@withContext null
         val cleanEdit = editInstruction.trim()
         if (cleanEdit.isBlank()) return@withContext null
 
@@ -690,9 +691,68 @@ object HybridRoutineGenerator {
         val allLibrary = StretchLibrary.ALL_100_STRETCHES
         val hubById = buildHubMap(context, allLibrary)
         val fullCatalogForAi = buildFullDeduplicatedCatalog(allLibrary, hubById, posturePreference)
+        val fullRankedPool = selectCandidatePool(
+            prompt = cleanEdit,
+            posturePreference = posturePreference,
+            allLibrary = allLibrary,
+            hubById = hubById,
+            maxCandidates = 65
+        )
         val currentMinutes = (currentPlan.totalDurationSeconds / 60).coerceIn(3, 60)
         val targetMinutes = extractTargetMinutes(cleanEdit, currentMinutes)
+        val onDeviceReady = cachedOnDeviceAvailable ?: false
 
+        // Tier 1: On-Device TPU refinement (runs offline when available and not forced to Cloud)
+        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD
+        if (tryOnDevice) {
+            val nanoRefinePrompt = buildNanoRefinementPrompt(
+                currentPlan = currentPlan,
+                editInstruction = cleanEdit,
+                posturePreference = posturePreference,
+                fullCatalog = fullCatalogForAi
+            )
+            val startedMs = System.currentTimeMillis()
+            val deferred = backgroundScope.async {
+                runCatching {
+                    val model = createOnDeviceModel()
+                    val sb = StringBuilder()
+                    model.generateContentStream(nanoRefinePrompt).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            sb.append(piece)
+                            val live = extractLiveStreamedThoughts(sb.toString())
+                            if (live.isNotBlank()) onStreamingThought(live)
+                        }
+                    }
+                    val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                    val rawText = sb.toString()
+                    Log.i(TAG, "On-device TPU refined routine in ${elapsedMs}ms (${rawText.length} chars)")
+                    parseModelResponseToPlan(
+                        rawText = rawText,
+                        inferenceTier = InferenceTier.ON_DEVICE_NPU,
+                        targetMinutes = targetMinutes,
+                        allLibrary = allLibrary,
+                        context = context,
+                        hardwareAccelerator = hwName,
+                        modelName = _capabilityFlow.value.modelName ?: "Gemini Nano",
+                        latencyMs = elapsedMs,
+                        candidateCount = fullCatalogForAi.size,
+                        fallbackCandidates = fullRankedPool
+                    )
+                }.onFailure { t ->
+                    Log.w(TAG, "On-device TPU refine failed (${t.javaClass.simpleName}): ${t.message}")
+                }.getOrNull()
+            }
+            val nanoResult = withTimeoutOrNull(ON_DEVICE_AI_DEADLINE_MS) { deferred.await() }
+            if (nanoResult != null) return@withContext nanoResult
+            deferred.cancel()
+        }
+
+        if (enginePreference == AiEnginePreference.ON_DEVICE || !hasValidatedInternet(context)) {
+            return@withContext null
+        }
+
+        // Tier 2: Cloud Gemini refinement
         val refinePrompt = buildCloudRefinementPrompt(
             currentPlan = currentPlan,
             editInstruction = cleanEdit,
@@ -726,7 +786,8 @@ object HybridRoutineGenerator {
                         hardwareAccelerator = hwName,
                         modelName = candidate.displayName,
                         latencyMs = elapsedMs,
-                        candidateCount = fullCatalogForAi.size
+                        candidateCount = fullCatalogForAi.size,
+                        fallbackCandidates = fullRankedPool
                     )
                 }.onFailure { t ->
                     Log.w(TAG, "Cloud chat refine (${candidate.modelId}) failed: ${t.message}")
@@ -969,16 +1030,41 @@ object HybridRoutineGenerator {
     ): String {
         val allIds = fullCatalog.joinToString(",") { it.id }
         return """
+            You are Stretch Coach, a yoga & mobility coach.
             User request: "$userGoal"
             Default duration (ONLY if request omits a time): $defaultChipMinutes min. Posture: ${posturePreference.label}.
-            First write 2 short coaching bullets under THOUGHTS: explaining why these poses fit, then $JSON_DELIMITER, then ONE JSON object with keys name, target_minutes, items ([{"id":"...","hold":45}]).
-            Format:
+            Structure: gentle warm-up -> targeted peak stretches -> restorative cool-down. Pair left/right poses.
+            First stream 3 concise anatomical bullets under THOUGHTS: (why these poses & holds fit), then $JSON_DELIMITER, then ONE JSON object with keys name, target_minutes, items ([{"id":"...","hold":45}]).
+            Example:
             THOUGHTS:
-            - Mobilizes lumbar spine gently before deeper hip holds.
-            - Pairs left/right stretches for balanced relief.
+            - Warms up the lumbar spine gently before deeper hip opening.
+            - Uses longer 50s unilateral holds to release tight hip flexors and glutes.
+            - Finishes with supine twists to decompress the lower back.
             $JSON_DELIMITER
             {"name":"Hip & Spine Flow","target_minutes":10,"items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"child_pose_lat_reach","hold":45}]}
             Full pose ID catalog:
+            $allIds
+        """.trimIndent()
+    }
+
+    internal fun buildNanoRefinementPrompt(
+        currentPlan: GeneratedRoutinePlan,
+        editInstruction: String,
+        posturePreference: PosturePreference,
+        fullCatalog: List<LibraryStretch>
+    ): String {
+        val currentCompact = currentPlan.stretches.joinToString(",") { s ->
+            "${s.libraryId ?: s.name}:${s.holdSeconds}"
+        }
+        val currentMin = (currentPlan.totalDurationSeconds / 60).coerceAtLeast(1)
+        val allIds = fullCatalog.joinToString(",") { it.id }
+        return """
+            Edit this routine ("${currentPlan.name}", ~${currentMin}m): $currentCompact
+            User edit: "$editInstruction". Posture: ${posturePreference.label}.
+            Keep fitting poses, swap/add/remove or change hold seconds to match the edit. Pick ONLY IDs from the catalog.
+            First write 2 short bullets under THOUGHTS: explaining what you changed and why, then $JSON_DELIMITER, then ONE JSON object:
+            {"name":"...","target_minutes":$currentMin,"items":[{"id":"...","hold":45}]}
+            Catalog IDs:
             $allIds
         """.trimIndent()
     }

@@ -62,7 +62,7 @@ fun AiRoutineBuilderDialog(
     state: AiRoutineBuilderState,
     capability: OnDeviceCapability,
     onGenerate: (prompt: String, targetMinutes: Int, posture: PosturePreference, engine: AiEnginePreference) -> Unit,
-    onRefine: (editInstruction: String, posture: PosturePreference) -> Unit = { _, _ -> },
+    onRefine: (editInstruction: String, posture: PosturePreference, engine: AiEnginePreference) -> Unit = { _, _, _ -> },
     onSavePlan: (GeneratedRoutinePlan) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit
@@ -163,6 +163,8 @@ fun AiRoutineBuilderDialog(
                             )
                             Text(
                                 text = when {
+                                    state.isRefining && capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
+                                        "Refining routine on ${capability.hardwareAccelerator}..."
                                     state.isRefining ->
                                         "Refining routine with Cloud Gemini..."
                                     enginePreference == AiEnginePreference.CLOUD ->
@@ -365,8 +367,13 @@ fun AiRoutineBuilderDialog(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val refineEngineLabel = if (capability.isAvailable && enginePreference != AiEnginePreference.CLOUD) {
+                                        "Refine with On-Device TPU"
+                                    } else {
+                                        "Refine with Cloud AI"
+                                    }
                                     Text(
-                                        text = "Refine with Cloud AI",
+                                        text = refineEngineLabel,
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -396,7 +403,7 @@ fun AiRoutineBuilderDialog(
                                 ) {
                                     quickEdits.forEach { chip ->
                                         Surface(
-                                            onClick = { onRefine(chip, posturePreference) },
+                                            onClick = { onRefine(chip, posturePreference, enginePreference) },
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.surface
                                         ) {
@@ -435,7 +442,7 @@ fun AiRoutineBuilderDialog(
                                             if (followUpPrompt.isNotBlank()) {
                                                 val msg = followUpPrompt.trim()
                                                 followUpPrompt = ""
-                                                onRefine(msg, posturePreference)
+                                                onRefine(msg, posturePreference, enginePreference)
                                             }
                                         },
                                         enabled = followUpPrompt.isNotBlank(),

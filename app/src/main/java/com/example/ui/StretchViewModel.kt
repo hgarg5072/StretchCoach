@@ -438,7 +438,8 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
 
     fun refineAiRoutineWithChat(
         editInstruction: String,
-        posturePreference: com.example.ai.PosturePreference
+        posturePreference: com.example.ai.PosturePreference,
+        enginePreference: com.example.ai.AiEnginePreference = com.example.ai.AiEnginePreference.AUTO
     ) {
         val currentState = _aiRoutineBuilderState.value as? AiRoutineBuilderState.Preview ?: return
         val cleanEdit = editInstruction.trim()
@@ -449,12 +450,13 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
                 streamingThinking = "",
                 isRefining = true
             )
-            val refined = com.example.ai.HybridRoutineGenerator.refineRoutineWithCloudChat(
+            val refined = com.example.ai.HybridRoutineGenerator.refineRoutineWithChat(
                 context = getApplication(),
                 currentPlan = currentState.plan,
                 editInstruction = cleanEdit,
                 chatHistory = currentState.chatHistory,
                 posturePreference = posturePreference,
+                enginePreference = enginePreference,
                 onStreamingThought = { liveThoughts ->
                     _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating(
                         streamingThinking = liveThoughts,
@@ -473,7 +475,11 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
                 )
             } else {
                 _aiRoutineBuilderState.value = currentState.copy(
-                    refineError = "Cloud AI could not refine right now (check internet or try again)."
+                    refineError = if (enginePreference == com.example.ai.AiEnginePreference.ON_DEVICE) {
+                        "On-Device TPU could not refine this request. Try shorter wording or switch to Auto."
+                    } else {
+                        "AI could not refine right now (check connection or try again)."
+                    }
                 )
             }
         }
