@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.AiEnginePreference
 import com.example.ai.GeneratedRoutinePlan
 import com.example.ai.InferenceTier
 import com.example.ai.OnDeviceCapability
@@ -58,7 +59,7 @@ import com.example.ui.AiRoutineBuilderState
 fun AiRoutineBuilderDialog(
     state: AiRoutineBuilderState,
     capability: OnDeviceCapability,
-    onGenerate: (prompt: String, targetMinutes: Int, posture: PosturePreference) -> Unit,
+    onGenerate: (prompt: String, targetMinutes: Int, posture: PosturePreference, engine: AiEnginePreference) -> Unit,
     onSavePlan: (GeneratedRoutinePlan) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit
@@ -66,6 +67,7 @@ fun AiRoutineBuilderDialog(
     var prompt by remember { mutableStateOf("") }
     var targetMinutes by remember { mutableIntStateOf(10) }
     var posturePreference by remember { mutableStateOf(PosturePreference.ANY) }
+    var enginePreference by remember { mutableStateOf(AiEnginePreference.AUTO) }
 
     val quickPresets = listOf(
         "Desk neck & shoulders relief" to 8,
@@ -150,10 +152,13 @@ fun AiRoutineBuilderDialog(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = if (capability.isAvailable) {
-                                "Thinking with Gemini Nano on ${capability.hardwareAccelerator}..."
-                            } else {
-                                "Thinking with Cloud Gemini 3.8 Flash..."
+                            text = when {
+                                enginePreference == AiEnginePreference.CLOUD ->
+                                    "Thinking with Cloud Gemini 3.5 Flash-Lite..."
+                                capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
+                                    "Thinking with Gemini Nano on ${capability.hardwareAccelerator}..."
+                                else ->
+                                    "Thinking with Cloud Gemini 3.5 Flash-Lite..."
                             },
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = MaterialTheme.colorScheme.onSurface
@@ -311,7 +316,7 @@ fun AiRoutineBuilderDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Describe how your body feels or your goal. Uses your device NPU (Gemini Nano) when available, or Cloud Gemini 3.8 Flash.",
+                            text = "Describe how your body feels or your goal. Switch between On-Device TPU (Gemini Nano) and Cloud Gemini below to compare.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -407,6 +412,29 @@ fun AiRoutineBuilderDialog(
                                 )
                             }
                         }
+
+                        Text(
+                            text = "AI Engine:",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AiEnginePreference.entries.forEach { eng ->
+                                val enabled = eng != AiEnginePreference.ON_DEVICE || capability.isAvailable
+                                FilterChip(
+                                    selected = enginePreference == eng,
+                                    enabled = enabled,
+                                    onClick = { enginePreference = eng },
+                                    label = { Text(eng.label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -439,7 +467,8 @@ fun AiRoutineBuilderDialog(
                             onGenerate(
                                 prompt.ifBlank { "Balanced full-body mobility" },
                                 targetMinutes,
-                                posturePreference
+                                posturePreference,
+                                enginePreference
                             )
                         },
                         shape = RoundedCornerShape(12.dp),

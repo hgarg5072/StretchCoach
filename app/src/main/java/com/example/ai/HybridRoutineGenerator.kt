@@ -43,6 +43,12 @@ enum class PosturePreference(val label: String) {
     STANDING("Standing Only")
 }
 
+enum class AiEnginePreference(val label: String) {
+    AUTO("Auto"),
+    ON_DEVICE("On-Device TPU"),
+    CLOUD("Cloud Gemini")
+}
+
 enum class InferenceTier(val badgeLabel: String, val detailLabel: String) {
     ON_DEVICE_NPU(
         badgeLabel = "On-Device NPU",
@@ -95,7 +101,7 @@ object HybridRoutineGenerator {
     private const val SECONDARY_CLOUD_MODEL = "gemini-3.8-flash"
     private const val TERTIARY_CLOUD_MODEL = "gemini-flash-latest"
     private const val CLOUD_AI_DEADLINE_MS = 12_000L
-    private const val ON_DEVICE_AI_DEADLINE_MS = 8_000L
+    private const val ON_DEVICE_AI_DEADLINE_MS = 25_000L
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isDownloadingOnDevice = AtomicBoolean(false)
@@ -118,19 +124,19 @@ object HybridRoutineGenerator {
             modelId = PRIMARY_CLOUD_MODEL,
             displayName = "Gemini 3.5 Flash-Lite",
             thinkingLevel = ThinkingLevel.MINIMAL,
-            maxOutputTokens = 768
+            maxOutputTokens = 1536
         ),
         CloudModelCandidate(
             modelId = SECONDARY_CLOUD_MODEL,
             displayName = "Gemini 3.8 Flash",
             thinkingLevel = ThinkingLevel.LOW,
-            maxOutputTokens = 1024
+            maxOutputTokens = 1536
         ),
         CloudModelCandidate(
             modelId = TERTIARY_CLOUD_MODEL,
             displayName = "Gemini Flash Latest",
             thinkingLevel = ThinkingLevel.LOW,
-            maxOutputTokens = 1024
+            maxOutputTokens = 1536
         )
     )
 
@@ -141,8 +147,8 @@ object HybridRoutineGenerator {
         modelName = PRIMARY_CLOUD_MODEL,
         onDeviceConfig = OnDeviceConfig(
             mode = InferenceMode.ONLY_ON_DEVICE,
-            maxOutputTokens = 384,
-            temperature = 0.35f
+            maxOutputTokens = 230,
+            temperature = 0.25f
         )
     )
 
@@ -192,9 +198,10 @@ object HybridRoutineGenerator {
 
         // Google Tensor TPU
         if ("tensor" in combined || "gs101" in combined || "gs201" in combined ||
-            "zuma" in combined || "laguna" in combined || "cloudripper" in combined
+            "zuma" in combined || "laguna" in combined || "santafe" in combined || "cloudripper" in combined
         ) {
             val gen = when {
+                "g6" in combined || "santafe" in combined -> "G6"
                 "g5" in combined || "laguna" in combined -> "G5"
                 "g4" in combined || "zumapro" in combined -> "G4"
                 "g3" in combined || "zuma" in combined -> "G3"
@@ -267,10 +274,15 @@ object HybridRoutineGenerator {
     @OptIn(PublicPreviewAPI::class)
     suspend fun checkOnDeviceCapability(): OnDeviceCapability = withContext(Dispatchers.IO) {
         val hwName = detectDeviceAcceleratorName()
+        var shouldTriggerDownload = false
+        var downloadExtension: com.google.firebase.ai.OnDeviceExtension? = null
+        var downloadModelName: String? = null
+
         val capability = try {
             val model = createOnDeviceModel()
             val extension = model.onDeviceExtension
             if (extension == null) {
+                Log.i(TAG, "onDeviceExtension is null on $hwName")
                 cachedOnDeviceAvailable = false
                 OnDeviceCapability(
                     isAvailable = false,
@@ -280,9 +292,16 @@ object HybridRoutineGenerator {
             } else {
                 val status = extension.checkStatus()
                 val modelName = runCatching { extension.getModelName() }.getOrNull()
+                Log.i(TAG, "AICore checkStatus=$status modelName=$modelName hw=$hwName")
                 when (status) {
                     OnDeviceModelStatus.AVAILABLE -> {
                         cachedOnDeviceAvailable = true
+                        backgroundScope.launch {
+                            runCatching {
+                                extension.warmUp()
+                                Log.i(TAG, "AICore Gemini Nano warmed up on $hwName")
+                            }
+                        }
                         OnDeviceCapability(
                             isAvailable = true,
                             modelName = modelName,
@@ -292,7 +311,9 @@ object HybridRoutineGenerator {
                     }
                     OnDeviceModelStatus.DOWNLOADABLE, OnDeviceModelStatus.DOWNLOADING -> {
                         cachedOnDeviceAvailable = false
-                        startOnDeviceDownloadIfNeeded(extension, hwName, modelName)
+                        shouldTriggerDownload = true
+                        downloadExtension = extension
+                        downloadModelName = modelName
                         OnDeviceCapability(
                             isAvailable = false,
                             isDownloadable = true,
@@ -313,14 +334,20 @@ object HybridRoutineGenerator {
             }
         } catch (t: Throwable) {
             cachedOnDeviceAvailable = false
-            Log.d(TAG, "On-device AI check fell back cleanly: ${t.message}")
+            Log.w(TAG, "On-device AI check fell back cleanly: ${t.javaClass.simpleName}: ${t.message}")
             OnDeviceCapability(
                 isAvailable = false,
                 hardwareAccelerator = hwName,
                 statusLabel = "Cloud Gemini / Smart Flow • $hwName"
             )
         }
+        // Publish initial status BEFORE launching async download so fast DownloadFailed/Completed events are never overwritten
         _capabilityFlow.value = capability
+        if (shouldTriggerDownload) {
+            downloadExtension?.let { ext ->
+                startOnDeviceDownloadIfNeeded(ext, hwName, downloadModelName)
+            }
+        }
         capability
     }
 
@@ -333,11 +360,14 @@ object HybridRoutineGenerator {
         if (!isDownloadingOnDevice.compareAndSet(false, true)) return
         backgroundScope.launch {
             var totalBytes = 0L
+            var terminalHandled = false
             try {
+                Log.i(TAG, "Starting AICore Gemini Nano download on $hwName...")
                 extension.download().collect { status ->
                     when (status) {
                         is DownloadStatus.DownloadStarted -> {
                             totalBytes = status.bytesToDownload
+                            Log.i(TAG, "AICore DownloadStarted: bytesToDownload=$totalBytes")
                             val totalMb = if (totalBytes > 0) " (${totalBytes / (1024 * 1024)} MB)" else ""
                             _capabilityFlow.value = OnDeviceCapability(
                                 isAvailable = false,
@@ -354,6 +384,7 @@ object HybridRoutineGenerator {
                             } else {
                                 "${status.totalBytesDownloaded / (1024 * 1024)} MB"
                             }
+                            Log.d(TAG, "AICore DownloadInProgress: ${status.totalBytesDownloaded}/$totalBytes ($progressText)")
                             _capabilityFlow.value = OnDeviceCapability(
                                 isAvailable = false,
                                 isDownloadable = true,
@@ -363,8 +394,10 @@ object HybridRoutineGenerator {
                             )
                         }
                         is DownloadStatus.DownloadCompleted -> {
+                            terminalHandled = true
                             cachedOnDeviceAvailable = true
                             val resolvedName = runCatching { extension.getModelName() }.getOrNull() ?: initialModelName
+                            Log.i(TAG, "AICore DownloadCompleted! modelName=$resolvedName")
                             runCatching { extension.warmUp() }
                             _capabilityFlow.value = OnDeviceCapability(
                                 isAvailable = true,
@@ -375,22 +408,61 @@ object HybridRoutineGenerator {
                             )
                         }
                         is DownloadStatus.DownloadFailed -> {
+                            terminalHandled = true
                             cachedOnDeviceAvailable = false
-                            Log.w(TAG, "Gemini Nano download failed: ${status.exception.message}")
+                            val errMsg = status.exception.message.orEmpty()
+                            Log.w(TAG, "AICore DownloadFailed (${status.exception.javaClass.simpleName}): $errMsg", status.exception)
+                            val reasonHint = when {
+                                "battery" in errMsg.lowercase() || "charging" in errMsg.lowercase() -> "Charge >20% to finish Nano download"
+                                "network" in errMsg.lowercase() || "wifi" in errMsg.lowercase() -> "Connect to Wi-Fi for Nano download"
+                                "storage" in errMsg.lowercase() || "space" in errMsg.lowercase() -> "Free storage for Nano download"
+                                else -> "Nano paused • Using Cloud / Smart Flow"
+                            }
                             _capabilityFlow.value = OnDeviceCapability(
                                 isAvailable = false,
                                 isDownloadable = true,
                                 modelName = initialModelName,
                                 hardwareAccelerator = hwName,
-                                statusLabel = "Cloud Gemini / Smart Flow • $hwName"
+                                statusLabel = "$hwName • $reasonHint"
                             )
                         }
                     }
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "Gemini Nano download stream error: ${t.message}")
+                terminalHandled = true
+                Log.w(TAG, "Gemini Nano download stream error (${t.javaClass.simpleName}): ${t.message}", t)
+                _capabilityFlow.value = OnDeviceCapability(
+                    isAvailable = false,
+                    isDownloadable = true,
+                    modelName = initialModelName,
+                    hardwareAccelerator = hwName,
+                    statusLabel = "Cloud Gemini / Smart Flow • $hwName"
+                )
             } finally {
                 isDownloadingOnDevice.set(false)
+                if (!terminalHandled) {
+                    val recheck = runCatching { extension.checkStatus() }.getOrNull()
+                    Log.i(TAG, "AICore download flow ended without terminal event; recheck=$recheck")
+                    if (recheck == OnDeviceModelStatus.AVAILABLE) {
+                        cachedOnDeviceAvailable = true
+                        val resolvedName = runCatching { extension.getModelName() }.getOrNull() ?: initialModelName
+                        _capabilityFlow.value = OnDeviceCapability(
+                            isAvailable = true,
+                            isDownloadable = false,
+                            modelName = resolvedName,
+                            hardwareAccelerator = hwName,
+                            statusLabel = "Using $hwName (${resolvedName ?: "Gemini Nano"})"
+                        )
+                    } else if (recheck != OnDeviceModelStatus.DOWNLOADING) {
+                        _capabilityFlow.value = OnDeviceCapability(
+                            isAvailable = false,
+                            isDownloadable = recheck == OnDeviceModelStatus.DOWNLOADABLE,
+                            modelName = initialModelName,
+                            hardwareAccelerator = hwName,
+                            statusLabel = "Cloud Gemini / Smart Flow • $hwName"
+                        )
+                    }
+                }
             }
         }
     }
@@ -407,7 +479,8 @@ object HybridRoutineGenerator {
         context: Context,
         userPrompt: String,
         targetMinutes: Int = 10,
-        posturePreference: PosturePreference = PosturePreference.ANY
+        posturePreference: PosturePreference = PosturePreference.ANY,
+        enginePreference: AiEnginePreference = AiEnginePreference.AUTO
     ): GeneratedRoutinePlan = withContext(Dispatchers.IO) {
         val cleanPrompt = userPrompt.trim().ifBlank { "Balanced full-body mobility and relaxation" }
         val resolvedMinutes = extractTargetMinutes(cleanPrompt, targetMinutes)
@@ -417,20 +490,22 @@ object HybridRoutineGenerator {
         val allLibrary = StretchLibrary.ALL_100_STRETCHES
         val hubById = buildHubMap(context, allLibrary)
 
-        // Pre-rank top 28 relevant stretches (with benefits) to keep prompt fast & within Gemini Nano's window
-        val candidates = selectCandidatePool(
+        // Full posture-filtered catalog (ALL unique poses, NO descriptions) so the AI itself chooses from the entire library
+        val fullCatalogForAi = buildFullDeduplicatedCatalog(allLibrary, hubById, resolvedPosture)
+        // Ranked fallback pool used ONLY for Tier 3 Offline Smart Flow or extreme 40-60m Nano token-cap top-up
+        val fullRankedPool = selectCandidatePool(
             prompt = cleanPrompt,
             posturePreference = resolvedPosture,
             allLibrary = allLibrary,
             hubById = hubById,
-            maxCandidates = 28
+            maxCandidates = 65
         )
 
         val llmPrompt = buildCompactPrompt(
             userGoal = cleanPrompt,
-            targetMinutes = resolvedMinutes,
+            defaultChipMinutes = targetMinutes,
             posturePreference = resolvedPosture,
-            candidates = candidates,
+            fullCatalog = fullCatalogForAi,
             hubById = hubById
         )
 
@@ -441,27 +516,41 @@ object HybridRoutineGenerator {
         var fallbackReason = "AI did not respond within 12s — switched to Instant Smart Flow"
         val totalStartMs = System.currentTimeMillis()
 
-        // Tier 1: On-Device Gemini Nano (only when already downloaded & AVAILABLE)
-        if (onDeviceReady) {
+        // Tier 1: On-Device Gemini Nano (when AVAILABLE and not forced to Cloud)
+        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD
+        if (tryOnDevice) {
             val startedMs = System.currentTimeMillis()
+            val nanoPrompt = buildNanoPrompt(
+                userGoal = cleanPrompt,
+                defaultChipMinutes = targetMinutes,
+                posturePreference = resolvedPosture,
+                fullCatalog = fullCatalogForAi
+            )
             val deferred = backgroundScope.async {
                 runCatching {
                     val model = createOnDeviceModel()
-                    val response = model.generateContent(llmPrompt)
+                    val response = model.generateContent(nanoPrompt)
                     val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                    parseModelResponseToPlan(
-                        rawText = response.text.orEmpty(),
+                    val rawText = response.text.orEmpty()
+                    Log.i(TAG, "On-device Gemini Nano responded in ${elapsedMs}ms (${rawText.length} chars): ${rawText.take(220)}")
+                    val plan = parseModelResponseToPlan(
+                        rawText = rawText,
                         inferenceTier = InferenceTier.ON_DEVICE_NPU,
                         targetMinutes = resolvedMinutes,
                         allLibrary = allLibrary,
                         context = context,
                         hardwareAccelerator = hwName,
-                        modelName = "Gemini Nano",
+                        modelName = _capabilityFlow.value.modelName ?: "Gemini Nano",
                         latencyMs = elapsedMs,
-                        candidateCount = candidates.size
+                        candidateCount = fullCatalogForAi.size,
+                        fallbackCandidates = fullRankedPool
                     )
+                    if (plan == null) {
+                        Log.w(TAG, "On-device Gemini Nano returned unparseable JSON: $rawText")
+                    }
+                    plan
                 }.onFailure { t ->
-                    Log.w(TAG, "On-device Gemini Nano failed: ${t.message}")
+                    Log.w(TAG, "On-device Gemini Nano failed (${t.javaClass.simpleName}): ${t.message}", t)
                 }.getOrNull()
             }
             val onDevicePlan = withTimeoutOrNull(ON_DEVICE_AI_DEADLINE_MS) { deferred.await() }
@@ -469,8 +558,10 @@ object HybridRoutineGenerator {
             deferred.cancel()
         }
 
-        // Tier 2: Cloud Gemini with strict non-blocking 3-second deadline
-        if (!isOnline) {
+        // Tier 2: Cloud Gemini (skipped when user explicitly selected On-Device TPU)
+        if (enginePreference == AiEnginePreference.ON_DEVICE) {
+            fallbackReason = "On-Device TPU did not finish in time — switched to Instant Smart Flow"
+        } else if (!isOnline) {
             fallbackReason = "Offline — built instantly with Smart Flow"
         } else {
             val deferred = backgroundScope.async {
@@ -489,7 +580,8 @@ object HybridRoutineGenerator {
                             hardwareAccelerator = hwName,
                             modelName = candidate.displayName,
                             latencyMs = elapsedMs,
-                            candidateCount = candidates.size
+                            candidateCount = fullCatalogForAi.size,
+                            fallbackCandidates = fullRankedPool
                         )
                     }.onFailure { t ->
                         Log.w(TAG, "Cloud model ${candidate.modelId} failed (${t.javaClass.simpleName}: ${t.message})")
@@ -508,13 +600,13 @@ object HybridRoutineGenerator {
             deferred.cancel()
         }
 
-        // Tier 3: Instant Offline Smart Flow Matcher (no LLM/chatbot, always succeeds within 3s)
+        // Tier 3: Instant Offline Smart Flow Matcher (no LLM/chatbot, always succeeds)
         val elapsedMs = (System.currentTimeMillis() - totalStartMs).coerceAtLeast(1L)
         generateLocalSmartFlowRoutine(
             prompt = cleanPrompt,
             targetMinutes = resolvedMinutes,
             posturePreference = resolvedPosture,
-            candidates = candidates,
+            candidates = fullRankedPool,
             allLibrary = allLibrary,
             context = context,
             hardwareAccelerator = hwName,
@@ -617,7 +709,7 @@ object HybridRoutineGenerator {
         val regex = Regex("""(\d{1,2})\s*(min|mins|minute|minutes|m)\b""", RegexOption.IGNORE_CASE)
         val match = regex.find(prompt)
         val parsed = match?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return (parsed ?: fallbackMinutes).coerceIn(3, 45)
+        return (parsed ?: fallbackMinutes).coerceIn(3, 60)
     }
 
     internal fun extractPosturePreference(prompt: String, explicit: PosturePreference): PosturePreference {
@@ -727,32 +819,63 @@ object HybridRoutineGenerator {
         return score
     }
 
+    internal fun buildFullDeduplicatedCatalog(
+        allLibrary: List<LibraryStretch>,
+        hubById: Map<String, PostureHub>,
+        posturePreference: PosturePreference
+    ): List<LibraryStretch> {
+        val seenKeys = mutableSetOf<String>()
+        val uniqueAll = allLibrary.filter { seenKeys.add(poseDeduplicationKey(it)) }
+        val filtered = uniqueAll.filter { s ->
+            matchesPosture(hubById[s.id] ?: PostureHub.STANDING, posturePreference)
+        }
+        return filtered.ifEmpty { uniqueAll }
+    }
+
+    internal fun buildNanoPrompt(
+        userGoal: String,
+        defaultChipMinutes: Int,
+        posturePreference: PosturePreference,
+        fullCatalog: List<LibraryStretch>
+    ): String {
+        // Send ALL unique pose IDs (comma-separated, ~650 tokens) with zero descriptions so Nano sees the entire library
+        val allIds = fullCatalog.joinToString(",") { it.id }
+        return """
+            User request: "$userGoal"
+            Default duration (ONLY if user request does not specify a time): $defaultChipMinutes min. Posture: ${posturePreference.label}.
+            Choose the best pose IDs from the full catalog and a hold time in seconds (20-120s) per pose so total time (~8s prep + hold each) matches the requested duration.
+            Return ONE single JSON object (NOT an array):
+            {"name":"...","target_minutes":10,"rationale":"1 short sentence explaining why these poses were chosen","items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"child_pose_lat_reach","hold":45}]}
+            Full pose ID catalog:
+            $allIds
+        """.trimIndent()
+    }
+
     internal fun buildCompactPrompt(
         userGoal: String,
-        targetMinutes: Int,
+        defaultChipMinutes: Int,
         posturePreference: PosturePreference,
-        candidates: List<LibraryStretch>,
+        fullCatalog: List<LibraryStretch>,
         hubById: Map<String, PostureHub>
     ): String {
-        val targetCount = ((targetMinutes * 60) / 48).coerceIn(4, 18)
-        val catalogLines = candidates.joinToString("\n") { s ->
+        // Send ALL unique poses as compact id|Name|Hub (no descriptions — Gemini already knows yoga/stretching anatomy)
+        val catalogLines = fullCatalog.joinToString("\n") { s ->
             val hub = hubById[s.id]?.name ?: "STANDING"
-            val sec = s.defaultPrepSeconds + s.defaultHoldSeconds
-            val shortBenefit = s.benefits.trim().take(52)
-            "${s.id}|${s.name}|${s.category.title}|$hub|${sec}s|$shortBenefit"
+            "${s.id}|${s.name}|$hub"
         }
         return """
             You are Stretch Coach, an expert yoga & mobility coach.
-            Build a routine for: "$userGoal"
-            Target duration: ~$targetMinutes minutes (~$targetCount stretches).
+            User request: "$userGoal"
+            Default duration (ONLY use if the user's request does not mention a duration): $defaultChipMinutes minutes.
             Posture filter: ${posturePreference.label}.
             Rules:
-            - Choose ONLY stretch IDs from the catalog below.
-            - If you pick a Right-side stretch, also include its Left-side pair.
-            - Never pick two stretches that target the exact same pose.
-            - Output ONLY valid compact JSON with keys: name, description, rationale, thinking (array of 3 concise reasoning steps), stretch_ids.
-            Example: {"name":"Evening Spine Unwind","description":"Gentle floor mobility for lower back relief","rationale":"Focuses on seated and supine decompression","thinking":["Identified lower back tightness and evening wind-down goal","Selected gentle kneeling and supine decompression poses","Balanced left and right spinal twists for symmetry"],"stretch_ids":["cat_cow_spinal_flow","supta_matsyendrasana_twist_right","supta_matsyendrasana_twist_left"]}
-            Catalog (id|name|category|hub|duration|benefit):
+            - If the user mentions a duration in their request (e.g. "50 mins", "half an hour", "7 min"), honor THAT duration over the default and return it in "target_minutes".
+            - Choose ONLY stretch IDs from the full catalog below. Pick the right number of stretches AND set "hold" (in seconds, 20-120s) for each stretch so total session time (~8s prep + hold per pose) naturally matches target_minutes.
+            - If you pick a Right-side stretch, also include its Left-side pair with the same hold time.
+            - Never pick two stretches for the same pose.
+            - Output ONLY valid compact JSON with keys: name, target_minutes, description, rationale, thinking (array of 4-5 clear, insightful coaching reasons explaining WHY this routine and these specific poses & hold durations were chosen for the user's body/goal — do NOT mention catalog size, default chips, or system plumbing), items (array of {"id":"...","hold":45}).
+            Example: {"name":"Evening Spine Unwind","target_minutes":10,"description":"Gentle floor mobility for lower back relief","rationale":"Decompresses the lumbar spine and opens tight hip flexors before sleep","thinking":["Begins with Cat-Cow to lubricate lumbar discs before deeper holds","Uses Child's Pose with Lat Reach to decompress the lower back and ribcage","Pairs Supine Spinal Twists on both sides at 50s holds to release piriformis and glute tension","Finishes on the floor to keep the nervous system calm for sleep"],"items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"supta_matsyendrasana_twist_right","hold":50},{"id":"supta_matsyendrasana_twist_left","hold":50}]}
+            Full Catalog (id|name|hub):
             $catalogLines
         """.trimIndent()
     }
@@ -766,7 +889,8 @@ object HybridRoutineGenerator {
         hardwareAccelerator: String = detectDeviceAcceleratorName(),
         modelName: String = if (inferenceTier == InferenceTier.ON_DEVICE_NPU) "Gemini Nano" else "Gemini 3.8 Flash",
         latencyMs: Long = 0L,
-        candidateCount: Int = 34
+        candidateCount: Int = 34,
+        fallbackCandidates: List<LibraryStretch> = emptyList()
     ): GeneratedRoutinePlan? {
         val jsonStart = rawText.indexOf('{')
         val jsonEnd = rawText.lastIndexOf('}')
@@ -775,41 +899,108 @@ object HybridRoutineGenerator {
         val jsonStr = rawText.substring(jsonStart, jsonEnd + 1)
         val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return null
 
-        val idsArray = obj.optJSONArray("stretch_ids") ?: return null
+        val aiTargetMinutes = obj.optInt("target_minutes", -1).takeIf { it in 3..60 }
+        val effectiveTargetMinutes = aiTargetMinutes ?: targetMinutes
+
         val byId = allLibrary.associateBy { it.id }
         val picked = mutableListOf<LibraryStretch>()
+        val aiHoldById = mutableMapOf<String, Int>()
         val seenIds = mutableSetOf<String>()
 
-        for (i in 0 until idsArray.length()) {
-            val id = idsArray.optString(i).trim()
-            val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
-            if (seenIds.add(match.id)) {
-                picked.add(match)
+        // Preferred format: "items": [{"id": "...", "hold": 45}, ...] (AI controls both poses AND hold duration)
+        val itemsArray = obj.optJSONArray("items")
+        if (itemsArray != null && itemsArray.length() > 0) {
+            for (i in 0 until itemsArray.length()) {
+                val itemObj = itemsArray.optJSONObject(i) ?: continue
+                val id = itemObj.optString("id").trim()
+                val aiHold = itemObj.optInt("hold", -1).takeIf { it in 15..180 }
+                val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
+                if (seenIds.add(match.id)) {
+                    picked.add(match)
+                    if (aiHold != null) aiHoldById[match.id] = aiHold
+                }
+                val partnerId = findBilateralPartnerId(match.id)
+                if (partnerId != null && seenIds.add(partnerId)) {
+                    byId[partnerId]?.let { partner ->
+                        picked.add(partner)
+                        if (aiHold != null) aiHoldById[partner.id] = aiHold
+                    }
+                }
             }
-            val partnerId = findBilateralPartnerId(match.id)
-            if (partnerId != null && seenIds.add(partnerId)) {
-                byId[partnerId]?.let { picked.add(it) }
+        }
+
+        // Backwards-compatible fallback: "stretch_ids": ["id1", "id2", ...]
+        if (picked.isEmpty()) {
+            val idsArray = obj.optJSONArray("stretch_ids") ?: return null
+            for (i in 0 until idsArray.length()) {
+                val id = idsArray.optString(i).trim()
+                val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
+                if (seenIds.add(match.id)) {
+                    picked.add(match)
+                }
+                val partnerId = findBilateralPartnerId(match.id)
+                if (partnerId != null && seenIds.add(partnerId)) {
+                    byId[partnerId]?.let { picked.add(it) }
+                }
             }
         }
 
         if (picked.size < 2) return null
 
-        val name = obj.optString("name").trim().ifBlank { "AI Custom Flow ($targetMinutes min)" }.take(80)
+        // Only top up if the model returned far less than the requested duration (e.g. Nano's 256-token output cap on 30-60m)
+        val targetSec = effectiveTargetMinutes * 60
+        var toppedUpCount = 0
+        if (fallbackCandidates.isNotEmpty()) {
+            val seenPoseKeys = picked.map { poseDeduplicationKey(it) }.toMutableSet()
+            val currentSec = picked.sumOf { it.defaultPrepSeconds + (aiHoldById[it.id] ?: it.defaultHoldSeconds) }
+            val maxScale = if (effectiveTargetMinutes >= 30) 1.65f else 1.25f
+            if ((currentSec * maxScale).toInt() < (targetSec * 0.80f).toInt()) {
+                var accumSec = currentSec
+                val fillTargetSec = (targetSec / (if (effectiveTargetMinutes >= 30) 1.35f else 1.05f)).toInt()
+                for (cand in fallbackCandidates) {
+                    if (accumSec >= fillTargetSec || picked.size >= 50) break
+                    if (cand.id in seenIds || !seenPoseKeys.add(poseDeduplicationKey(cand))) continue
+                    seenIds.add(cand.id)
+                    picked.add(cand)
+                    accumSec += cand.defaultPrepSeconds + cand.defaultHoldSeconds
+                    toppedUpCount++
+                    val partnerId = findBilateralPartnerId(cand.id)
+                    if (partnerId != null && partnerId !in seenIds) {
+                        byId[partnerId]?.let { partner ->
+                            if (seenPoseKeys.add(poseDeduplicationKey(partner))) {
+                                seenIds.add(partnerId)
+                                picked.add(partner)
+                                accumSec += partner.defaultPrepSeconds + partner.defaultHoldSeconds
+                                toppedUpCount++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val name = obj.optString("name").trim().ifBlank { "AI Custom Flow ($effectiveTargetMinutes min)" }.take(80)
         val description = obj.optString("description").trim()
-            .ifBlank { "Personalized $targetMinutes-minute mobility sequence." }
+            .ifBlank { "Personalized $effectiveTargetMinutes-minute mobility sequence." }
             .take(240)
-        val rationale = obj.optString("rationale").trim().take(200)
+        val topCategories = picked.map { it.category.title }.distinct().take(3).joinToString(", ")
+        val rationale = obj.optString("rationale").trim()
+            .ifBlank { "Focused on $topCategories with balanced left/right symmetry for your ${effectiveTargetMinutes}-minute goal." }
+            .take(200)
+
+        val entities = buildSmartFlowEntities(picked, effectiveTargetMinutes, context, aiHoldById)
+        val actualMin = (entities.sumOf { it.preparationSeconds + it.holdSeconds } / 60).coerceAtLeast(1)
 
         val modelThinking = mutableListOf<String>()
+        val latencySec = String.format(java.util.Locale.US, "%.1fs", latencyMs / 1000.0)
         val engineSummary = if (inferenceTier == InferenceTier.ON_DEVICE_NPU) {
-            "Engine: $modelName on $hardwareAccelerator (${latencyMs}ms)"
+            "$modelName • $hardwareAccelerator • ~${actualMin} min ($latencySec)"
         } else {
-            "Engine: $modelName via Cloud (${latencyMs}ms)"
+            "$modelName • Cloud • ~${actualMin} min ($latencySec)"
         }
         modelThinking.add(engineSummary)
-        modelThinking.add("Reviewed top $candidateCount of ${allLibrary.size} unique stretches (with benefits & posture hubs)")
         val thinkingArr = obj.optJSONArray("thinking")
-        if (thinkingArr != null) {
+        if (thinkingArr != null && thinkingArr.length() > 0) {
             for (i in 0 until thinkingArr.length()) {
                 val step = thinkingArr.optString(i).trim()
                 if (step.isNotBlank()) modelThinking.add(step)
@@ -817,9 +1008,6 @@ object HybridRoutineGenerator {
         } else if (rationale.isNotBlank()) {
             modelThinking.add(rationale)
         }
-
-        val entities = buildSmartFlowEntities(picked, targetMinutes, context)
-        modelThinking.add("Sequenced ${entities.size} unique stretches in Smart Flow posture order (~${targetMinutes} min)")
 
         return GeneratedRoutinePlan(
             name = name,
@@ -852,16 +1040,26 @@ object HybridRoutineGenerator {
     private fun buildSmartFlowEntities(
         selected: List<LibraryStretch>,
         targetMinutes: Int,
-        context: Context?
+        context: Context?,
+        aiHoldById: Map<String, Int> = emptyMap()
     ): List<StretchEntity> {
         val seenKeys = mutableSetOf<String>()
         val uniqueSelected = selected.filter { seenKeys.add(poseDeduplicationKey(it)) }
-        val rawTotal = uniqueSelected.sumOf { it.defaultPrepSeconds + it.defaultHoldSeconds }.coerceAtLeast(1)
+        val hasAiHolds = aiHoldById.isNotEmpty()
+        val rawTotal = uniqueSelected.sumOf { it.defaultPrepSeconds + (aiHoldById[it.id] ?: it.defaultHoldSeconds) }.coerceAtLeast(1)
         val targetSec = targetMinutes * 60
-        val holdScale = (targetSec.toFloat() / rawTotal.toFloat()).coerceIn(0.75f, 1.35f)
+        val maxScale = if (targetMinutes >= 30) 1.85f else 1.35f
+        val maxHold = if (targetMinutes >= 30) 120 else 90
+        // If the AI explicitly provided hold durations per pose and total is already within ±20% of target, preserve exact AI holds
+        val holdScale = if (hasAiHolds && rawTotal in (targetSec * 0.80f).toInt()..(targetSec * 1.20f).toInt()) {
+            1.0f
+        } else {
+            (targetSec.toFloat() / rawTotal.toFloat()).coerceIn(0.75f, maxScale)
+        }
 
         val rawEntities = uniqueSelected.mapIndexed { idx, lib ->
-            val scaledHold = ((lib.defaultHoldSeconds * holdScale) / 5f).roundToInt() * 5
+            val baseHold = aiHoldById[lib.id] ?: lib.defaultHoldSeconds
+            val scaledHold = if (holdScale == 1.0f) baseHold else ((baseHold * holdScale) / 5f).roundToInt() * 5
             StretchEntity(
                 routineId = 0L,
                 libraryId = lib.id,
@@ -869,7 +1067,7 @@ object HybridRoutineGenerator {
                 indianName = lib.indianName,
                 category = lib.category.title,
                 preparationSeconds = lib.defaultPrepSeconds,
-                holdSeconds = scaledHold.coerceIn(15, 90),
+                holdSeconds = scaledHold.coerceIn(15, maxHold),
                 prepCue = lib.prepCue,
                 holdCue = lib.holdCue,
                 notes = lib.benefits,

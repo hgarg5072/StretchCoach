@@ -394,7 +394,8 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
     fun generateAiRoutine(
         prompt: String,
         targetMinutes: Int,
-        posturePreference: com.example.ai.PosturePreference
+        posturePreference: com.example.ai.PosturePreference,
+        enginePreference: com.example.ai.AiEnginePreference = com.example.ai.AiEnginePreference.AUTO
     ) {
         viewModelScope.launch {
             _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating
@@ -403,7 +404,8 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
                     context = getApplication(),
                     userPrompt = prompt,
                     targetMinutes = targetMinutes,
-                    posturePreference = posturePreference
+                    posturePreference = posturePreference,
+                    enginePreference = enginePreference
                 )
                 _aiRoutineBuilderState.value = AiRoutineBuilderState.Preview(plan)
             } catch (e: Exception) {
@@ -421,6 +423,12 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
                 description = plan.description,
                 stretches = plan.stretches
             )
+            // Mark newly created AI routine as Smart Flow active so the Flow pill reflects its state and toggles cleanly
+            val inserted = stretchRepository.getStretchesForRoutineSync(newId)
+            if (inserted.size >= 2) {
+                smartFlowPrefs.edit().putString("routine_$newId", inserted.map { it.id }.joinToString(",")).apply()
+                _smartFlowActiveRoutineIds.update { it + newId }
+            }
             _selectedRoutineId.value = newId
             _aiRoutineBuilderState.value = AiRoutineBuilderState.Idle
             onSaved()
@@ -836,8 +844,9 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
             val sortedIds = sorted.map { it.id }
 
             if (currentIds == sortedIds) {
-                // Already in Smart Flow order (e.g. pressed before this toggle existed) ->
-                // restore canonical built-in default order if this is a built-in routine.
+                // Already in Smart Flow order:
+                // - For built-in routines, restore canonical default order if toggled off.
+                // - For custom / AI-built routines, activate Flow ✓ so the button visibly responds.
                 val activeRoutine = allRoutines.value.find { it.id == routineId }
                 val matchingDefault = activeRoutine?.let { r ->
                     AppDatabase.DEFAULT_ROUTINES.find { it.name.equals(r.name, ignoreCase = true) }
@@ -856,6 +865,9 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
                             ?: Int.MAX_VALUE
                     }
                     stretchRepository.updateSortOrders(restored.map { it.id })
+                } else {
+                    smartFlowPrefs.edit().putString(prefKey, currentIds.joinToString(",")).apply()
+                    _smartFlowActiveRoutineIds.update { it + routineId }
                 }
                 return@launch
             }

@@ -43,6 +43,7 @@ import com.example.ui.components.DuplicateRoutineDialog
 import com.example.ui.components.EditRoutineDialog
 import com.example.ui.components.EditStretchDialog
 import com.example.ui.components.RoutineSelectorRow
+import com.example.ui.components.RoutineStretchPreviewDialog
 import com.example.ui.components.RoutineSummaryCard
 import com.example.ui.components.StretchItemCard
 
@@ -84,6 +85,7 @@ fun RoutineScreen(
     var showLibraryDialog by remember { mutableStateOf(false) }
     var editingStretch by remember { mutableStateOf<StretchEntity?>(null) }
     var showEditDialog by remember { mutableStateOf(false) }
+    var previewStretchIndex by remember { mutableStateOf<Int?>(null) }
     var routineToDelete by remember { mutableStateOf<RoutineEntity?>(null) }
     var routineToDuplicate by remember { mutableStateOf<RoutineEntity?>(null) }
     var routineToEdit by remember { mutableStateOf<RoutineEntity?>(null) }
@@ -270,6 +272,9 @@ fun RoutineScreen(
                         onToggleVoiceCue = { voiceEnabled ->
                             viewModel.toggleStretchVoiceCue(stretch.id, voiceEnabled)
                         },
+                        onPreview = {
+                            previewStretchIndex = index
+                        },
                         onEdit = {
                             editingStretch = stretch
                             showEditDialog = true
@@ -429,8 +434,8 @@ fun RoutineScreen(
         AiRoutineBuilderDialog(
             state = aiRoutineState,
             capability = onDeviceAiCapability,
-            onGenerate = { prompt, targetMinutes, posture ->
-                viewModel.generateAiRoutine(prompt, targetMinutes, posture)
+            onGenerate = { prompt, targetMinutes, posture, engine ->
+                viewModel.generateAiRoutine(prompt, targetMinutes, posture, engine)
             },
             onSavePlan = { plan ->
                 viewModel.saveGeneratedAiRoutine(plan) {
@@ -475,6 +480,29 @@ fun RoutineScreen(
             },
             existingStretchNames = stretches.map { it.name.lowercase().trim() }.toSet()
         )
+    }
+
+    // Live Video Preview Dialog for any stretch in any routine
+    previewStretchIndex?.let { startIndex ->
+        if (localStretches.isNotEmpty()) {
+            RoutineStretchPreviewDialog(
+                stretches = localStretches,
+                initialIndex = startIndex,
+                onDismiss = { previewStretchIndex = null },
+                onEdit = { stretchToEdit ->
+                    previewStretchIndex = null
+                    editingStretch = stretchToEdit
+                    showEditDialog = true
+                },
+                onPlayFromHere = { stretchToPlay ->
+                    previewStretchIndex = null
+                    val enabledIndex = localStretches.filter { it.enabled }.indexOfFirst { it.id == stretchToPlay.id }
+                    if (enabledIndex >= 0) {
+                        onStartRoutine(enabledIndex)
+                    }
+                }
+            )
+        }
     }
 
     // Edit/Add Stretch Dialog

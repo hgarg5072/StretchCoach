@@ -24,7 +24,7 @@ class HybridRoutineGeneratorTest {
         assertEquals(15, HybridRoutineGenerator.extractTargetMinutes("Give me a 15 minutes morning flow", 10))
         assertEquals(8, HybridRoutineGenerator.extractTargetMinutes("Quick 8m desk break", 10))
         assertEquals(10, HybridRoutineGenerator.extractTargetMinutes("No time mentioned", 10))
-        assertEquals(45, HybridRoutineGenerator.extractTargetMinutes("99 minutes marathon", 10))
+        assertEquals(60, HybridRoutineGenerator.extractTargetMinutes("99 minutes marathon", 10))
     }
 
     @Test
@@ -132,18 +132,50 @@ class HybridRoutineGeneratorTest {
     }
 
     @Test
-    fun buildCompactPrompt_includesStretchBenefitsAndThinkingInstruction() {
+    fun buildCompactPrompt_sendsFullCatalogWithoutDescriptionsAndRequestsAiHolds() {
         val hubMap = HybridRoutineGenerator.buildHubMap(null, allLibrary)
-        val candidates = allLibrary.take(5)
+        val fullCatalog = HybridRoutineGenerator.buildFullDeduplicatedCatalog(allLibrary, hubMap, PosturePreference.ANY)
         val prompt = HybridRoutineGenerator.buildCompactPrompt(
             userGoal = "Desk neck relief",
-            targetMinutes = 8,
+            defaultChipMinutes = 8,
             posturePreference = PosturePreference.ANY,
-            candidates = candidates,
+            fullCatalog = fullCatalog,
             hubById = hubMap
         )
-        assertTrue("Prompt should include benefit column", "benefit" in prompt)
+        assertTrue("Prompt should include full catalog header", "Full Catalog (id|name|hub):" in prompt)
         assertTrue("Prompt should request thinking steps", "thinking" in prompt)
-        assertTrue("Prompt should include actual stretch benefit text", candidates.first().benefits.take(20) in prompt)
+        assertTrue("Prompt should request per-pose hold items", "\"items\"" in prompt)
+        assertTrue("Prompt should let AI resolve target_minutes", "target_minutes" in prompt)
+    }
+
+    @Test
+    fun parseModelResponseToPlan_honorsAiTargetMinutesAndPerPoseHoldSeconds() {
+        val raw = """
+            {
+              "name": "Quick 5m Neck Reset",
+              "target_minutes": 5,
+              "rationale": "Targets cervical spine and upper trapezius",
+              "thinking": ["Honored 5-minute chat duration", "Set 50s holds per side"],
+              "items": [
+                {"id": "neck_side_right", "hold": 50},
+                {"id": "doorway_chest_opener", "hold": 60}
+              ]
+            }
+        """.trimIndent()
+        val plan = HybridRoutineGenerator.parseModelResponseToPlan(
+            rawText = raw,
+            inferenceTier = InferenceTier.CLOUD_GEMINI,
+            targetMinutes = 15,
+            allLibrary = allLibrary,
+            context = null
+        )
+        assertNotNull(plan)
+        plan!!
+        val neckRight = plan.stretches.first { it.libraryId == "neck_side_right" }
+        val neckLeft = plan.stretches.first { it.libraryId == "neck_side_left" }
+        val chest = plan.stretches.first { it.libraryId == "doorway_chest_opener" }
+        assertTrue("AI-chosen hold should be honored closely", neckRight.holdSeconds >= 45)
+        assertEquals("Paired left side should inherit AI hold", neckRight.holdSeconds, neckLeft.holdSeconds)
+        assertTrue("Chest opener hold should be >= 55s", chest.holdSeconds >= 55)
     }
 }

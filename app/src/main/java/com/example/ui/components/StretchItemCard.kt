@@ -72,6 +72,7 @@ fun StretchItemCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onPlaySingle: () -> Unit,
+    onPreview: () -> Unit = onEdit,
     modifier: Modifier = Modifier,
     isDragging: Boolean = false,
     dragOffsetY: Float = 0f,
@@ -105,7 +106,7 @@ fun StretchItemCard(
                 .animateContentSize()
                 .clip(RoundedCornerShape(16.dp))
                 .combinedClickable(
-                    onClick = onEdit,
+                    onClick = onPreview,
                     onLongClick = { showLongPressMenu = true }
                 )
                 .testTag("stretch_card_${stretch.id}"),
