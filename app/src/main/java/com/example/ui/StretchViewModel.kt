@@ -38,8 +38,15 @@ enum class PlayerState {
 
 sealed class AiRoutineBuilderState {
     data object Idle : AiRoutineBuilderState()
-    data object Generating : AiRoutineBuilderState()
-    data class Preview(val plan: com.example.ai.GeneratedRoutinePlan) : AiRoutineBuilderState()
+    data class Generating(
+        val streamingThinking: String = "",
+        val isRefining: Boolean = false
+    ) : AiRoutineBuilderState()
+    data class Preview(
+        val plan: com.example.ai.GeneratedRoutinePlan,
+        val chatHistory: List<com.example.ai.AiChatTurn> = emptyList(),
+        val refineError: String? = null
+    ) : AiRoutineBuilderState()
     data class Error(val message: String) : AiRoutineBuilderState()
 }
 
@@ -398,19 +405,75 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
         enginePreference: com.example.ai.AiEnginePreference = com.example.ai.AiEnginePreference.AUTO
     ) {
         viewModelScope.launch {
-            _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating
+            _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating()
             try {
                 val plan = com.example.ai.HybridRoutineGenerator.generateRoutine(
                     context = getApplication(),
                     userPrompt = prompt,
                     targetMinutes = targetMinutes,
                     posturePreference = posturePreference,
-                    enginePreference = enginePreference
+                    enginePreference = enginePreference,
+                    onStreamingThought = { liveThoughts ->
+                        _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating(
+                            streamingThinking = liveThoughts,
+                            isRefining = false
+                        )
+                    }
                 )
-                _aiRoutineBuilderState.value = AiRoutineBuilderState.Preview(plan)
+                val initialTurn = com.example.ai.AiChatTurn(
+                    userMessage = prompt,
+                    coachSummary = plan.rationale.ifBlank { "Created ${plan.name} (${plan.stretches.size} stretches)." }
+                )
+                _aiRoutineBuilderState.value = AiRoutineBuilderState.Preview(
+                    plan = plan,
+                    chatHistory = listOf(initialTurn)
+                )
             } catch (e: Exception) {
                 _aiRoutineBuilderState.value = AiRoutineBuilderState.Error(
                     e.message ?: "Could not generate routine. Please try again."
+                )
+            }
+        }
+    }
+
+    fun refineAiRoutineWithChat(
+        editInstruction: String,
+        posturePreference: com.example.ai.PosturePreference
+    ) {
+        val currentState = _aiRoutineBuilderState.value as? AiRoutineBuilderState.Preview ?: return
+        val cleanEdit = editInstruction.trim()
+        if (cleanEdit.isBlank()) return
+
+        viewModelScope.launch {
+            _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating(
+                streamingThinking = "",
+                isRefining = true
+            )
+            val refined = com.example.ai.HybridRoutineGenerator.refineRoutineWithCloudChat(
+                context = getApplication(),
+                currentPlan = currentState.plan,
+                editInstruction = cleanEdit,
+                chatHistory = currentState.chatHistory,
+                posturePreference = posturePreference,
+                onStreamingThought = { liveThoughts ->
+                    _aiRoutineBuilderState.value = AiRoutineBuilderState.Generating(
+                        streamingThinking = liveThoughts,
+                        isRefining = true
+                    )
+                }
+            )
+            if (refined != null) {
+                val updatedHistory = currentState.chatHistory + com.example.ai.AiChatTurn(
+                    userMessage = cleanEdit,
+                    coachSummary = refined.rationale.ifBlank { "Updated ${refined.name} (${refined.stretches.size} stretches)." }
+                )
+                _aiRoutineBuilderState.value = AiRoutineBuilderState.Preview(
+                    plan = refined,
+                    chatHistory = updatedHistory
+                )
+            } else {
+                _aiRoutineBuilderState.value = currentState.copy(
+                    refineError = "Cloud AI could not refine right now (check internet or try again)."
                 )
             }
         }

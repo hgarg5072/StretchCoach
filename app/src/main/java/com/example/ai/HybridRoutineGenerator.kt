@@ -72,6 +72,11 @@ data class OnDeviceCapability(
     val statusLabel: String = "Cloud Gemini 3.5 Flash-Lite • ${HybridRoutineGenerator.detectDeviceAcceleratorName()}"
 )
 
+data class AiChatTurn(
+    val userMessage: String,
+    val coachSummary: String
+)
+
 data class GeneratedRoutinePlan(
     val name: String,
     val description: String,
@@ -100,8 +105,9 @@ object HybridRoutineGenerator {
     private const val PRIMARY_CLOUD_MODEL = "gemini-3.5-flash-lite"
     private const val SECONDARY_CLOUD_MODEL = "gemini-3.8-flash"
     private const val TERTIARY_CLOUD_MODEL = "gemini-flash-latest"
-    private const val CLOUD_AI_DEADLINE_MS = 12_000L
-    private const val ON_DEVICE_AI_DEADLINE_MS = 25_000L
+    private const val CLOUD_AI_DEADLINE_MS = 18_000L
+    private const val ON_DEVICE_AI_DEADLINE_MS = 22_000L
+    private const val JSON_DELIMITER = "---JSON---"
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isDownloadingOnDevice = AtomicBoolean(false)
@@ -147,7 +153,7 @@ object HybridRoutineGenerator {
         modelName = PRIMARY_CLOUD_MODEL,
         onDeviceConfig = OnDeviceConfig(
             mode = InferenceMode.ONLY_ON_DEVICE,
-            maxOutputTokens = 230,
+            maxOutputTokens = 240,
             temperature = 0.25f
         )
     )
@@ -160,7 +166,6 @@ object HybridRoutineGenerator {
         generationConfig = generationConfig {
             temperature = 0.35f
             maxOutputTokens = candidate.maxOutputTokens
-            responseMimeType = "application/json"
             thinkingConfig = thinkingConfig {
                 thinkingLevel = candidate.thinkingLevel
             }
@@ -468,11 +473,46 @@ object HybridRoutineGenerator {
     }
 
     /**
-     * Generates a personalized routine using a 3-Tier Hybrid pipeline with a hard non-blocking deadline:
-     * - Tier 1: On-Device NPU/TPU (Gemini Nano via Android AICore) — up to 8s when available on device.
-     * - Tier 2: Fast Cloud Gemini fallback chain — hard 3-second deadline (detached async so UI never blocks).
-     * - Tier 3: Instant Offline Smart Flow Matcher (no LLM) — automatically kicks in if offline, on error,
-     *           or if no AI response arrives within the deadline.
+     * Extracts human-readable coach reasoning from a live streaming buffer, hiding raw JSON once
+     * the delimiter or opening brace appears.
+     */
+    internal fun extractLiveStreamedThoughts(rawSoFar: String): String {
+        if (rawSoFar.isBlank()) return ""
+        val delimIdx = rawSoFar.indexOf(JSON_DELIMITER, ignoreCase = true)
+        val braceIdx = rawSoFar.indexOf('{')
+        val cutIdx = listOf(delimIdx, braceIdx).filter { it >= 0 }.minOrNull()
+        val thoughtPart = if (cutIdx != null) rawSoFar.substring(0, cutIdx) else rawSoFar
+        val cleaned = thoughtPart
+            .replace(Regex("(?i)^\\s*thoughts\\s*:?\\s*"), "")
+            .replace("```json", "")
+            .replace("```", "")
+            .trim()
+        return if (cutIdx != null && cleaned.isNotBlank()) {
+            "$cleaned\n\nBuilding pose sequence…"
+        } else {
+            cleaned
+        }
+    }
+
+    internal fun extractThoughtBullets(rawText: String): List<String> {
+        val delimIdx = rawText.indexOf(JSON_DELIMITER, ignoreCase = true)
+        val braceIdx = rawText.indexOf('{')
+        val cutIdx = listOf(delimIdx, braceIdx).filter { it >= 0 }.minOrNull() ?: return emptyList()
+        val header = rawText.substring(0, cutIdx)
+            .replace(Regex("(?i)^\\s*thoughts\\s*:?\\s*"), "")
+            .replace("```json", "")
+            .replace("```", "")
+            .trim()
+        if (header.isBlank()) return emptyList()
+        return header.lines()
+            .map { it.trim().removePrefix("-").removePrefix("•").removePrefix("*").trim() }
+            .filter { it.length >= 8 }
+            .take(6)
+    }
+
+    /**
+     * Generates a personalized routine using a 3-Tier Hybrid pipeline with live streaming Thinking
+     * on both On-Device TPU (Gemini Nano) and Cloud Gemini.
      */
     @OptIn(PublicPreviewAPI::class)
     suspend fun generateRoutine(
@@ -480,7 +520,8 @@ object HybridRoutineGenerator {
         userPrompt: String,
         targetMinutes: Int = 10,
         posturePreference: PosturePreference = PosturePreference.ANY,
-        enginePreference: AiEnginePreference = AiEnginePreference.AUTO
+        enginePreference: AiEnginePreference = AiEnginePreference.AUTO,
+        onStreamingThought: (String) -> Unit = {}
     ): GeneratedRoutinePlan = withContext(Dispatchers.IO) {
         val cleanPrompt = userPrompt.trim().ifBlank { "Balanced full-body mobility and relaxation" }
         val resolvedMinutes = extractTargetMinutes(cleanPrompt, targetMinutes)
@@ -490,9 +531,7 @@ object HybridRoutineGenerator {
         val allLibrary = StretchLibrary.ALL_100_STRETCHES
         val hubById = buildHubMap(context, allLibrary)
 
-        // Full posture-filtered catalog (ALL unique poses, NO descriptions) so the AI itself chooses from the entire library
         val fullCatalogForAi = buildFullDeduplicatedCatalog(allLibrary, hubById, resolvedPosture)
-        // Ranked fallback pool used ONLY for Tier 3 Offline Smart Flow or extreme 40-60m Nano token-cap top-up
         val fullRankedPool = selectCandidatePool(
             prompt = cleanPrompt,
             posturePreference = resolvedPosture,
@@ -509,14 +548,13 @@ object HybridRoutineGenerator {
             hubById = hubById
         )
 
-        // Never block on AICore check if we already know the capability (or if download is in progress)
         val onDeviceReady = cachedOnDeviceAvailable ?: false
         val isOnline = hasValidatedInternet(context)
 
-        var fallbackReason = "AI did not respond within 12s — switched to Instant Smart Flow"
+        var fallbackReason = "AI did not respond in time — switched to Instant Smart Flow"
         val totalStartMs = System.currentTimeMillis()
 
-        // Tier 1: On-Device Gemini Nano (when AVAILABLE and not forced to Cloud)
+        // Tier 1: On-Device Gemini Nano with live streaming Thinking
         val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD
         if (tryOnDevice) {
             val startedMs = System.currentTimeMillis()
@@ -529,10 +567,18 @@ object HybridRoutineGenerator {
             val deferred = backgroundScope.async {
                 runCatching {
                     val model = createOnDeviceModel()
-                    val response = model.generateContent(nanoPrompt)
+                    val sb = StringBuilder()
+                    model.generateContentStream(nanoPrompt).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            sb.append(piece)
+                            val live = extractLiveStreamedThoughts(sb.toString())
+                            if (live.isNotBlank()) onStreamingThought(live)
+                        }
+                    }
                     val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                    val rawText = response.text.orEmpty()
-                    Log.i(TAG, "On-device Gemini Nano responded in ${elapsedMs}ms (${rawText.length} chars): ${rawText.take(220)}")
+                    val rawText = sb.toString()
+                    Log.i(TAG, "On-device Gemini Nano streamed in ${elapsedMs}ms (${rawText.length} chars): ${rawText.take(220)}")
                     val plan = parseModelResponseToPlan(
                         rawText = rawText,
                         inferenceTier = InferenceTier.ON_DEVICE_NPU,
@@ -546,7 +592,7 @@ object HybridRoutineGenerator {
                         fallbackCandidates = fullRankedPool
                     )
                     if (plan == null) {
-                        Log.w(TAG, "On-device Gemini Nano returned unparseable JSON: $rawText")
+                        Log.w(TAG, "On-device Gemini Nano returned unparseable output: $rawText")
                     }
                     plan
                 }.onFailure { t ->
@@ -558,7 +604,7 @@ object HybridRoutineGenerator {
             deferred.cancel()
         }
 
-        // Tier 2: Cloud Gemini (skipped when user explicitly selected On-Device TPU)
+        // Tier 2: Cloud Gemini with live streaming Thinking
         if (enginePreference == AiEnginePreference.ON_DEVICE) {
             fallbackReason = "On-Device TPU did not finish in time — switched to Instant Smart Flow"
         } else if (!isOnline) {
@@ -569,10 +615,18 @@ object HybridRoutineGenerator {
                     val startedMs = System.currentTimeMillis()
                     val cloudPlan = runCatching {
                         val model = createCloudModel(candidate)
-                        val response = model.generateContent(llmPrompt)
+                        val sb = StringBuilder()
+                        model.generateContentStream(llmPrompt).collect { chunk ->
+                            val piece = chunk.text.orEmpty()
+                            if (piece.isNotEmpty()) {
+                                sb.append(piece)
+                                val live = extractLiveStreamedThoughts(sb.toString())
+                                if (live.isNotBlank()) onStreamingThought(live)
+                            }
+                        }
                         val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
                         parseModelResponseToPlan(
-                            rawText = response.text.orEmpty(),
+                            rawText = sb.toString(),
                             inferenceTier = InferenceTier.CLOUD_GEMINI,
                             targetMinutes = resolvedMinutes,
                             allLibrary = allLibrary,
@@ -589,7 +643,7 @@ object HybridRoutineGenerator {
                     }.getOrNull()
 
                     if (cloudPlan != null) {
-                        Log.i(TAG, "Cloud model ${candidate.modelId} succeeded in ${cloudPlan.latencyMs}ms (${cloudPlan.stretches.size} stretches)")
+                        Log.i(TAG, "Cloud model ${candidate.modelId} streamed in ${cloudPlan.latencyMs}ms (${cloudPlan.stretches.size} stretches)")
                         return@async cloudPlan
                     }
                 }
@@ -600,7 +654,7 @@ object HybridRoutineGenerator {
             deferred.cancel()
         }
 
-        // Tier 3: Instant Offline Smart Flow Matcher (no LLM/chatbot, always succeeds)
+        // Tier 3: Instant Offline Smart Flow Matcher
         val elapsedMs = (System.currentTimeMillis() - totalStartMs).coerceAtLeast(1L)
         generateLocalSmartFlowRoutine(
             prompt = cleanPrompt,
@@ -613,6 +667,81 @@ object HybridRoutineGenerator {
             latencyMs = elapsedMs,
             fallbackReason = fallbackReason
         )
+    }
+
+    /**
+     * Continuous Multi-Turn Cloud AI refinement: edits an existing [currentPlan] based on the user's
+     * follow-up chat instruction while streaming live coaching thoughts.
+     */
+    @OptIn(PublicPreviewAPI::class)
+    suspend fun refineRoutineWithCloudChat(
+        context: Context,
+        currentPlan: GeneratedRoutinePlan,
+        editInstruction: String,
+        chatHistory: List<AiChatTurn>,
+        posturePreference: PosturePreference = PosturePreference.ANY,
+        onStreamingThought: (String) -> Unit = {}
+    ): GeneratedRoutinePlan? = withContext(Dispatchers.IO) {
+        if (!hasValidatedInternet(context)) return@withContext null
+        val cleanEdit = editInstruction.trim()
+        if (cleanEdit.isBlank()) return@withContext null
+
+        val hwName = detectDeviceAcceleratorName()
+        val allLibrary = StretchLibrary.ALL_100_STRETCHES
+        val hubById = buildHubMap(context, allLibrary)
+        val fullCatalogForAi = buildFullDeduplicatedCatalog(allLibrary, hubById, posturePreference)
+        val currentMinutes = (currentPlan.totalDurationSeconds / 60).coerceIn(3, 60)
+        val targetMinutes = extractTargetMinutes(cleanEdit, currentMinutes)
+
+        val refinePrompt = buildCloudRefinementPrompt(
+            currentPlan = currentPlan,
+            editInstruction = cleanEdit,
+            chatHistory = chatHistory,
+            posturePreference = posturePreference,
+            fullCatalog = fullCatalogForAi,
+            hubById = hubById
+        )
+
+        val deferred = backgroundScope.async {
+            for (candidate in CLOUD_MODEL_CHAIN) {
+                val startedMs = System.currentTimeMillis()
+                val refined = runCatching {
+                    val model = createCloudModel(candidate)
+                    val sb = StringBuilder()
+                    model.generateContentStream(refinePrompt).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            sb.append(piece)
+                            val live = extractLiveStreamedThoughts(sb.toString())
+                            if (live.isNotBlank()) onStreamingThought(live)
+                        }
+                    }
+                    val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                    parseModelResponseToPlan(
+                        rawText = sb.toString(),
+                        inferenceTier = InferenceTier.CLOUD_GEMINI,
+                        targetMinutes = targetMinutes,
+                        allLibrary = allLibrary,
+                        context = context,
+                        hardwareAccelerator = hwName,
+                        modelName = candidate.displayName,
+                        latencyMs = elapsedMs,
+                        candidateCount = fullCatalogForAi.size
+                    )
+                }.onFailure { t ->
+                    Log.w(TAG, "Cloud chat refine (${candidate.modelId}) failed: ${t.message}")
+                }.getOrNull()
+
+                if (refined != null) {
+                    Log.i(TAG, "Cloud chat refined routine in ${refined.latencyMs}ms (${refined.stretches.size} stretches)")
+                    return@async refined
+                }
+            }
+            null
+        }
+        val result = withTimeoutOrNull(CLOUD_AI_DEADLINE_MS) { deferred.await() }
+        if (result == null) deferred.cancel()
+        result
     }
 
     internal fun generateLocalSmartFlowRoutine(
@@ -838,14 +967,17 @@ object HybridRoutineGenerator {
         posturePreference: PosturePreference,
         fullCatalog: List<LibraryStretch>
     ): String {
-        // Send ALL unique pose IDs (comma-separated, ~650 tokens) with zero descriptions so Nano sees the entire library
         val allIds = fullCatalog.joinToString(",") { it.id }
         return """
             User request: "$userGoal"
-            Default duration (ONLY if user request does not specify a time): $defaultChipMinutes min. Posture: ${posturePreference.label}.
-            Choose the best pose IDs from the full catalog and a hold time in seconds (20-120s) per pose so total time (~8s prep + hold each) matches the requested duration.
-            Return ONE single JSON object (NOT an array):
-            {"name":"...","target_minutes":10,"rationale":"1 short sentence explaining why these poses were chosen","items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"child_pose_lat_reach","hold":45}]}
+            Default duration (ONLY if request omits a time): $defaultChipMinutes min. Posture: ${posturePreference.label}.
+            First write 2 short coaching bullets under THOUGHTS: explaining why these poses fit, then $JSON_DELIMITER, then ONE JSON object with keys name, target_minutes, items ([{"id":"...","hold":45}]).
+            Format:
+            THOUGHTS:
+            - Mobilizes lumbar spine gently before deeper hip holds.
+            - Pairs left/right stretches for balanced relief.
+            $JSON_DELIMITER
+            {"name":"Hip & Spine Flow","target_minutes":10,"items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"child_pose_lat_reach","hold":45}]}
             Full pose ID catalog:
             $allIds
         """.trimIndent()
@@ -858,23 +990,80 @@ object HybridRoutineGenerator {
         fullCatalog: List<LibraryStretch>,
         hubById: Map<String, PostureHub>
     ): String {
-        // Send ALL unique poses as compact id|Name|Hub (no descriptions — Gemini already knows yoga/stretching anatomy)
         val catalogLines = fullCatalog.joinToString("\n") { s ->
             val hub = hubById[s.id]?.name ?: "STANDING"
             "${s.id}|${s.name}|$hub"
         }
         return """
-            You are Stretch Coach, an expert yoga & mobility coach.
+            You are Stretch Coach, a senior yoga therapist & sports physiotherapist.
             User request: "$userGoal"
             Default duration (ONLY use if the user's request does not mention a duration): $defaultChipMinutes minutes.
             Posture filter: ${posturePreference.label}.
-            Rules:
+
+            Coaching & Sequencing Principles:
             - If the user mentions a duration in their request (e.g. "50 mins", "half an hour", "7 min"), honor THAT duration over the default and return it in "target_minutes".
-            - Choose ONLY stretch IDs from the full catalog below. Pick the right number of stretches AND set "hold" (in seconds, 20-120s) for each stretch so total session time (~8s prep + hold per pose) naturally matches target_minutes.
-            - If you pick a Right-side stretch, also include its Left-side pair with the same hold time.
-            - Never pick two stretches for the same pose.
-            - Output ONLY valid compact JSON with keys: name, target_minutes, description, rationale, thinking (array of 4-5 clear, insightful coaching reasons explaining WHY this routine and these specific poses & hold durations were chosen for the user's body/goal — do NOT mention catalog size, default chips, or system plumbing), items (array of {"id":"...","hold":45}).
-            Example: {"name":"Evening Spine Unwind","target_minutes":10,"description":"Gentle floor mobility for lower back relief","rationale":"Decompresses the lumbar spine and opens tight hip flexors before sleep","thinking":["Begins with Cat-Cow to lubricate lumbar discs before deeper holds","Uses Child's Pose with Lat Reach to decompress the lower back and ribcage","Pairs Supine Spinal Twists on both sides at 50s holds to release piriformis and glute tension","Finishes on the floor to keep the nervous system calm for sleep"],"items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"supta_matsyendrasana_twist_right","hold":50},{"id":"supta_matsyendrasana_twist_left","hold":50}]}
+            - Structure the session intelligently: gentle joint warm-up -> targeted peak stretches for the user's stated muscles/pain points -> restorative decompression cool-down.
+            - Choose ONLY stretch IDs from the Full Catalog below. Set "hold" (seconds, 20-120s) per pose so total session time (~8s prep + hold per pose) naturally matches target_minutes.
+            - Always pair unilateral Right/Left stretches with matching hold times. Never pick duplicate poses.
+
+            Output Format (STRICT — stream THOUGHTS first so the user can read your live reasoning):
+            THOUGHTS:
+            - <4 to 5 insightful, anatomical coaching bullets explaining WHY you chose this progression, specific muscle groups targeted, and hold duration strategy. Never mention catalog counts or system rules.>
+            $JSON_DELIMITER
+            {"name":"...","target_minutes":10,"description":"...","rationale":"...","items":[{"id":"cat_cow_spinal_flow","hold":45},{"id":"supta_matsyendrasana_twist_right","hold":50},{"id":"supta_matsyendrasana_twist_left","hold":50}]}
+
+            Full Catalog (id|name|hub):
+            $catalogLines
+        """.trimIndent()
+    }
+
+    internal fun buildCloudRefinementPrompt(
+        currentPlan: GeneratedRoutinePlan,
+        editInstruction: String,
+        chatHistory: List<AiChatTurn>,
+        posturePreference: PosturePreference,
+        fullCatalog: List<LibraryStretch>,
+        hubById: Map<String, PostureHub>
+    ): String {
+        val currentLines = currentPlan.stretches.joinToString("\n") { s ->
+            "${s.libraryId ?: s.name}|${s.name}|${s.holdSeconds}s"
+        }
+        val historyBlock = if (chatHistory.isEmpty()) {
+            "None"
+        } else {
+            chatHistory.takeLast(4).joinToString("\n") { turn ->
+                "User: ${turn.userMessage}\nCoach: ${turn.coachSummary}"
+            }
+        }
+        val catalogLines = fullCatalog.joinToString("\n") { s ->
+            val hub = hubById[s.id]?.name ?: "STANDING"
+            "${s.id}|${s.name}|$hub"
+        }
+        val currentMin = (currentPlan.totalDurationSeconds / 60).coerceAtLeast(1)
+        return """
+            You are Stretch Coach, a senior yoga therapist & sports physiotherapist editing an existing routine in a continuous conversation.
+
+            Current Routine: "${currentPlan.name}" (~$currentMin min)
+            Current Stretches (id|name|hold):
+            $currentLines
+
+            Recent Conversation:
+            $historyBlock
+
+            New User Edit Request: "$editInstruction"
+            Posture filter: ${posturePreference.label}.
+
+            Rules:
+            - Keep stretches that still fit well, and surgically swap, add, remove, or adjust hold times to fulfill the user's edit request.
+            - Choose ONLY valid IDs from the Full Catalog below. Pair Right/Left stretches with equal hold times. No duplicate poses.
+            - If the user asks to shorten/lengthen the routine, update "target_minutes" and pose holds accordingly.
+
+            Output Format (STRICT — stream THOUGHTS first):
+            THOUGHTS:
+            - <3 to 4 clear coaching bullets explaining WHAT you changed and WHY it better serves the user's body/request.>
+            $JSON_DELIMITER
+            {"name":"...","target_minutes":$currentMin,"description":"...","rationale":"...","items":[{"id":"...","hold":45}]}
+
             Full Catalog (id|name|hub):
             $catalogLines
         """.trimIndent()
@@ -892,11 +1081,14 @@ object HybridRoutineGenerator {
         candidateCount: Int = 34,
         fallbackCandidates: List<LibraryStretch> = emptyList()
     ): GeneratedRoutinePlan? {
-        val jsonStart = rawText.indexOf('{')
-        val jsonEnd = rawText.lastIndexOf('}')
+        val streamedBullets = extractThoughtBullets(rawText)
+        val delimIdx = rawText.indexOf(JSON_DELIMITER, ignoreCase = true)
+        val jsonSearchRegion = if (delimIdx >= 0) rawText.substring(delimIdx + JSON_DELIMITER.length) else rawText
+        val jsonStart = jsonSearchRegion.indexOf('{')
+        val jsonEnd = jsonSearchRegion.lastIndexOf('}')
         if (jsonStart < 0 || jsonEnd <= jsonStart) return null
 
-        val jsonStr = rawText.substring(jsonStart, jsonEnd + 1)
+        val jsonStr = jsonSearchRegion.substring(jsonStart, jsonEnd + 1)
         val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return null
 
         val aiTargetMinutes = obj.optInt("target_minutes", -1).takeIf { it in 3..60 }
@@ -1000,7 +1192,9 @@ object HybridRoutineGenerator {
         }
         modelThinking.add(engineSummary)
         val thinkingArr = obj.optJSONArray("thinking")
-        if (thinkingArr != null && thinkingArr.length() > 0) {
+        if (streamedBullets.isNotEmpty()) {
+            modelThinking.addAll(streamedBullets)
+        } else if (thinkingArr != null && thinkingArr.length() > 0) {
             for (i in 0 until thinkingArr.length()) {
                 val step = thinkingArr.optString(i).trim()
                 if (step.isNotBlank()) modelThinking.add(step)

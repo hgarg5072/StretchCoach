@@ -143,9 +143,45 @@ class HybridRoutineGeneratorTest {
             hubById = hubMap
         )
         assertTrue("Prompt should include full catalog header", "Full Catalog (id|name|hub):" in prompt)
-        assertTrue("Prompt should request thinking steps", "thinking" in prompt)
+        assertTrue("Prompt should stream THOUGHTS first", "THOUGHTS:" in prompt)
+        assertTrue("Prompt should include JSON delimiter", "---JSON---" in prompt)
         assertTrue("Prompt should request per-pose hold items", "\"items\"" in prompt)
         assertTrue("Prompt should let AI resolve target_minutes", "target_minutes" in prompt)
+    }
+
+    @Test
+    fun extractLiveStreamedThoughts_streamsCleanBulletsAndHidesJson() {
+        val partial = "THOUGHTS:\n- Warms up spine with Cat-Cow\n- Targets deep hip flexors"
+        val live1 = HybridRoutineGenerator.extractLiveStreamedThoughts(partial)
+        assertTrue(live1.contains("Warms up spine"))
+        assertTrue(!live1.contains("THOUGHTS:"))
+
+        val withJson = "$partial\n---JSON---\n{\"name\":\"Hip Flow\",\"items\":["
+        val live2 = HybridRoutineGenerator.extractLiveStreamedThoughts(withJson)
+        assertTrue(live2.contains("Building pose sequence"))
+        assertTrue(!live2.contains("\"items\""))
+    }
+
+    @Test
+    fun parseModelResponseToPlan_parsesStreamedThoughtsAndDelimiterJson() {
+        val raw = """
+            THOUGHTS:
+            - Starts with gentle Cat-Cow to hydrate the lumbar spine.
+            - Uses bilateral Pigeon holds to release deep piriformis tension.
+            ---JSON---
+            {"name":"Hip Relief","target_minutes":10,"rationale":"Unlocks hips and lower back","items":[{"id":"neck_side_right","hold":45},{"id":"doorway_chest_opener","hold":50}]}
+        """.trimIndent()
+        val plan = HybridRoutineGenerator.parseModelResponseToPlan(
+            rawText = raw,
+            inferenceTier = InferenceTier.CLOUD_GEMINI,
+            targetMinutes = 10,
+            allLibrary = allLibrary,
+            context = null
+        )
+        assertNotNull(plan)
+        plan!!
+        assertTrue(plan.thinkingSteps.any { it.contains("Cat-Cow") })
+        assertTrue(plan.thinkingSteps.any { it.contains("Pigeon") })
     }
 
     @Test

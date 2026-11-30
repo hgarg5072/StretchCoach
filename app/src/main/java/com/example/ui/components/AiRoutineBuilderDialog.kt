@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
@@ -30,6 +31,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +62,7 @@ fun AiRoutineBuilderDialog(
     state: AiRoutineBuilderState,
     capability: OnDeviceCapability,
     onGenerate: (prompt: String, targetMinutes: Int, posture: PosturePreference, engine: AiEnginePreference) -> Unit,
+    onRefine: (editInstruction: String, posture: PosturePreference) -> Unit = { _, _ -> },
     onSavePlan: (GeneratedRoutinePlan) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit
@@ -143,37 +146,76 @@ fun AiRoutineBuilderDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 28.dp),
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(36.dp),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = when {
-                                enginePreference == AiEnginePreference.CLOUD ->
-                                    "Thinking with Cloud Gemini 3.5 Flash-Lite..."
-                                capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
-                                    "Thinking with Gemini Nano on ${capability.hardwareAccelerator}..."
-                                else ->
-                                    "Thinking with Cloud Gemini 3.5 Flash-Lite..."
-                            },
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = when {
+                                    state.isRefining ->
+                                        "Refining routine with Cloud Gemini..."
+                                    enginePreference == AiEnginePreference.CLOUD ->
+                                        "Thinking with Cloud Gemini 3.5 Flash-Lite..."
+                                    capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
+                                        "Thinking with Gemini Nano on ${capability.hardwareAccelerator}..."
+                                    else ->
+                                        "Thinking with Cloud Gemini 3.5 Flash-Lite..."
+                                },
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        if (state.streamingThinking.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_live_streaming_thinking")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Coach Thinking (live)",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = state.streamingThinking,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
                 is AiRoutineBuilderState.Preview -> {
                     val plan = state.plan
                     val totalMin = (plan.totalDurationSeconds / 60).coerceAtLeast(1)
-                    var showThinking by remember(plan) { mutableStateOf(false) }
+                    var showThinking by remember(plan) { mutableStateOf(true) }
+                    var followUpPrompt by remember(plan) { mutableStateOf("") }
+                    val quickEdits = listOf("Gentler on knees", "+5 mins", "-5 mins", "More neck & shoulders")
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 390.dp)
+                            .heightIn(max = 420.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -302,6 +344,113 @@ fun AiRoutineBuilderDialog(
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.primary
                                     )
+                                }
+                            }
+                        }
+
+                        // Continuous Multi-Turn Cloud AI Refinement Chat
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Refine with Cloud AI",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    val refineCount = (state.chatHistory.size - 1).coerceAtLeast(0)
+                                    if (refineCount > 0) {
+                                        Text(
+                                            text = "Edited ${refineCount}x",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                if (!state.refineError.isNullOrBlank()) {
+                                    Text(
+                                        text = state.refineError,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    quickEdits.forEach { chip ->
+                                        Surface(
+                                            onClick = { onRefine(chip, posturePreference) },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surface
+                                        ) {
+                                            Text(
+                                                text = chip,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = followUpPrompt,
+                                        onValueChange = { followUpPrompt = it },
+                                        placeholder = {
+                                            Text(
+                                                "e.g. swap Pigeon, add wrists, make 15m",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("ai_refine_chat_input")
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            if (followUpPrompt.isNotBlank()) {
+                                                val msg = followUpPrompt.trim()
+                                                followUpPrompt = ""
+                                                onRefine(msg, posturePreference)
+                                            }
+                                        },
+                                        enabled = followUpPrompt.isNotBlank(),
+                                        modifier = Modifier.testTag("ai_refine_send_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Send refinement",
+                                            tint = if (followUpPrompt.isNotBlank()) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
