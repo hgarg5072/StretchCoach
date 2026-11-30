@@ -727,8 +727,9 @@ object HybridRoutineGenerator {
                     val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
                     val rawText = sb.toString()
                     Log.i(TAG, "On-device TPU refined routine in ${elapsedMs}ms (${rawText.length} chars)")
-                    parseModelResponseToPlan(
+                    parseRefinementOrFullPlan(
                         rawText = rawText,
+                        currentPlan = currentPlan,
                         inferenceTier = InferenceTier.ON_DEVICE_NPU,
                         targetMinutes = targetMinutes,
                         allLibrary = allLibrary,
@@ -1061,9 +1062,18 @@ object HybridRoutineGenerator {
         return """
             Edit this routine ("${currentPlan.name}", ~${currentMin}m): $currentCompact
             User edit: "$editInstruction". Posture: ${posturePreference.label}.
-            Keep fitting poses, swap/add/remove or change hold seconds to match the edit. Pick ONLY IDs from the catalog.
-            First write 2 short bullets under THOUGHTS: explaining what you changed and why, then $JSON_DELIMITER, then ONE JSON object:
-            {"name":"...","target_minutes":$currentMin,"items":[{"id":"...","hold":45}]}
+            Return a COMPACT JSON PATCH (only what changes — do NOT repeat unchanged poses!) with optional keys:
+            - "hold_delta_sec": integer to add/subtract from every pose's hold (e.g. 5 or -5)
+            - "remove": ["id_to_remove"]
+            - "add": [{"id":"new_id","hold":45}] (ONLY valid IDs from catalog)
+            - "name": optional new routine name
+            First write 2 short bullets under THOUGHTS: explaining what you changed and why, then $JSON_DELIMITER, then ONE JSON patch object.
+            Example:
+            THOUGHTS:
+            - Added 5 seconds to each stretch hold to deepen tissue release.
+            - Kept the existing balanced posture sequence intact.
+            $JSON_DELIMITER
+            {"hold_delta_sec":5}
             Catalog IDs:
             $allIds
         """.trimIndent()
@@ -1155,6 +1165,160 @@ object HybridRoutineGenerator {
         """.trimIndent()
     }
 
+    /**
+     * Parses either a compact JSON refinement patch (`hold_delta_sec`, `remove`, `add`) OR a full
+     * routine JSON (`items` / `stretch_ids`), including truncated Nano output salvage.
+     */
+    internal fun parseRefinementOrFullPlan(
+        rawText: String,
+        currentPlan: GeneratedRoutinePlan,
+        inferenceTier: InferenceTier,
+        targetMinutes: Int,
+        allLibrary: List<LibraryStretch>,
+        context: Context?,
+        hardwareAccelerator: String,
+        modelName: String,
+        latencyMs: Long,
+        candidateCount: Int,
+        fallbackCandidates: List<LibraryStretch> = emptyList()
+    ): GeneratedRoutinePlan? {
+        val streamedBullets = extractThoughtBullets(rawText)
+        val delimIdx = rawText.indexOf(JSON_DELIMITER, ignoreCase = true)
+        val jsonRegion = if (delimIdx >= 0) rawText.substring(delimIdx + JSON_DELIMITER.length) else rawText
+        val jsonStart = jsonRegion.indexOf('{')
+        val jsonEnd = jsonRegion.lastIndexOf('}')
+        val obj = if (jsonStart >= 0 && jsonEnd > jsonStart) {
+            runCatching { JSONObject(jsonRegion.substring(jsonStart, jsonEnd + 1)) }.getOrNull()
+        } else null
+
+        val isPatch = obj != null && (
+            obj.has("hold_delta_sec") || obj.has("remove") || obj.has("add")
+        ) && !obj.has("items") && !obj.has("stretch_ids")
+
+        if (isPatch && obj != null) {
+            val holdDelta = obj.optInt("hold_delta_sec", 0).coerceIn(-60, 90)
+            val removeIds = mutableSetOf<String>()
+            obj.optJSONArray("remove")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i).trim()
+                    if (id.isNotBlank()) {
+                        removeIds.add(id)
+                        findBilateralPartnerId(id)?.let { removeIds.add(it) }
+                    }
+                }
+            }
+
+            val byId = allLibrary.associateBy { it.id }
+            val updatedStretches = currentPlan.stretches
+                .filter { s -> (s.libraryId ?: s.name) !in removeIds }
+                .map { s -> s.copy(holdSeconds = (s.holdSeconds + holdDelta).coerceIn(15, 180)) }
+                .toMutableList()
+
+            val existingIds = updatedStretches.mapNotNull { it.libraryId }.toMutableSet()
+            obj.optJSONArray("add")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val itemObj = arr.optJSONObject(i)
+                    val id = itemObj?.optString("id")?.trim() ?: arr.optString(i).trim()
+                    val customHold = itemObj?.optInt("hold", -1)?.takeIf { it in 15..180 }
+                    val lib = byId[id] ?: StretchLibrary.getById(id) ?: continue
+                    if (existingIds.add(lib.id)) {
+                        updatedStretches.add(
+                            StretchEntity(
+                                routineId = 0L,
+                                libraryId = lib.id,
+                                name = lib.name,
+                                indianName = lib.indianName,
+                                category = lib.category.title,
+                                preparationSeconds = lib.defaultPrepSeconds,
+                                holdSeconds = customHold ?: lib.defaultHoldSeconds,
+                                prepCue = lib.prepCue,
+                                holdCue = lib.holdCue,
+                                notes = lib.benefits,
+                                enabled = true,
+                                voiceCueEnabled = true,
+                                sortOrder = updatedStretches.size
+                            )
+                        )
+                    }
+                    findBilateralPartnerId(lib.id)?.let { partnerId ->
+                        if (existingIds.add(partnerId)) {
+                            byId[partnerId]?.let { partner ->
+                                updatedStretches.add(
+                                    StretchEntity(
+                                        routineId = 0L,
+                                        libraryId = partner.id,
+                                        name = partner.name,
+                                        indianName = partner.indianName,
+                                        category = partner.category.title,
+                                        preparationSeconds = partner.defaultPrepSeconds,
+                                        holdSeconds = customHold ?: partner.defaultHoldSeconds,
+                                        prepCue = partner.prepCue,
+                                        holdCue = partner.holdCue,
+                                        notes = partner.benefits,
+                                        enabled = true,
+                                        voiceCueEnabled = true,
+                                        sortOrder = updatedStretches.size
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (updatedStretches.isEmpty()) return null
+
+            val ordered = if (context != null) {
+                PoseManifestRepository.sortStretchesBySmartFlow(context, updatedStretches)
+            } else {
+                updatedStretches
+            }.mapIndexed { idx, s -> s.copy(sortOrder = idx) }
+
+            val actualMin = (ordered.sumOf { it.preparationSeconds + it.holdSeconds } / 60).coerceAtLeast(1)
+            val latencySec = String.format(java.util.Locale.US, "%.1fs", latencyMs / 1000.0)
+            val engineSummary = if (inferenceTier == InferenceTier.ON_DEVICE_NPU) {
+                "$modelName • $hardwareAccelerator • ~${actualMin} min ($latencySec)"
+            } else {
+                "$modelName • Cloud • ~${actualMin} min ($latencySec)"
+            }
+            val thinking = mutableListOf(engineSummary)
+            if (streamedBullets.isNotEmpty()) {
+                thinking.addAll(streamedBullets)
+            } else {
+                val desc = buildList {
+                    if (holdDelta != 0) add("Adjusted each hold by ${if (holdDelta > 0) "+$holdDelta" else "$holdDelta"}s")
+                    if (removeIds.isNotEmpty()) add("Removed ${removeIds.size} pose(s)")
+                }.joinToString(" • ").ifBlank { "Refined routine sequence" }
+                thinking.add(desc)
+            }
+
+            return currentPlan.copy(
+                name = obj.optString("name").trim().ifBlank { currentPlan.name }.take(80),
+                stretches = ordered,
+                inferenceTier = inferenceTier,
+                rationale = streamedBullets.firstOrNull() ?: currentPlan.rationale,
+                hardwareAccelerator = hardwareAccelerator,
+                modelName = modelName,
+                latencyMs = latencyMs,
+                thinkingSteps = thinking
+            )
+        }
+
+        // Otherwise fall back to full-plan parsing (with truncated-JSON salvage)
+        return parseModelResponseToPlan(
+            rawText = rawText,
+            inferenceTier = inferenceTier,
+            targetMinutes = targetMinutes,
+            allLibrary = allLibrary,
+            context = context,
+            hardwareAccelerator = hardwareAccelerator,
+            modelName = modelName,
+            latencyMs = latencyMs,
+            candidateCount = candidateCount,
+            fallbackCandidates = fallbackCandidates
+        )
+    }
+
     internal fun parseModelResponseToPlan(
         rawText: String,
         inferenceTier: InferenceTier,
@@ -1171,13 +1335,16 @@ object HybridRoutineGenerator {
         val delimIdx = rawText.indexOf(JSON_DELIMITER, ignoreCase = true)
         val jsonSearchRegion = if (delimIdx >= 0) rawText.substring(delimIdx + JSON_DELIMITER.length) else rawText
         val jsonStart = jsonSearchRegion.indexOf('{')
+        if (jsonStart < 0) return null
         val jsonEnd = jsonSearchRegion.lastIndexOf('}')
-        if (jsonStart < 0 || jsonEnd <= jsonStart) return null
 
-        val jsonStr = jsonSearchRegion.substring(jsonStart, jsonEnd + 1)
-        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return null
+        val obj = if (jsonEnd > jsonStart) {
+            runCatching { JSONObject(jsonSearchRegion.substring(jsonStart, jsonEnd + 1)) }.getOrNull()
+        } else null
 
-        val aiTargetMinutes = obj.optInt("target_minutes", -1).takeIf { it in 3..60 }
+        val rawJsonSlice = jsonSearchRegion.substring(jsonStart)
+        val aiTargetMinutes = obj?.optInt("target_minutes", -1)?.takeIf { it in 3..60 }
+            ?: Regex(""""target_minutes"\s*:\s*(\d{1,2})""").find(rawJsonSlice)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 3..60 }
         val effectiveTargetMinutes = aiTargetMinutes ?: targetMinutes
 
         val byId = allLibrary.associateBy { it.id }
@@ -1185,14 +1352,53 @@ object HybridRoutineGenerator {
         val aiHoldById = mutableMapOf<String, Int>()
         val seenIds = mutableSetOf<String>()
 
-        // Preferred format: "items": [{"id": "...", "hold": 45}, ...] (AI controls both poses AND hold duration)
-        val itemsArray = obj.optJSONArray("items")
-        if (itemsArray != null && itemsArray.length() > 0) {
-            for (i in 0 until itemsArray.length()) {
-                val itemObj = itemsArray.optJSONObject(i) ?: continue
-                val id = itemObj.optString("id").trim()
-                val aiHold = itemObj.optInt("hold", -1).takeIf { it in 15..180 }
-                val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
+        if (obj != null) {
+            // Preferred format: "items": [{"id": "...", "hold": 45}, ...]
+            val itemsArray = obj.optJSONArray("items")
+            if (itemsArray != null && itemsArray.length() > 0) {
+                for (i in 0 until itemsArray.length()) {
+                    val itemObj = itemsArray.optJSONObject(i) ?: continue
+                    val id = itemObj.optString("id").trim()
+                    val aiHold = itemObj.optInt("hold", -1).takeIf { it in 15..180 }
+                    val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
+                    if (seenIds.add(match.id)) {
+                        picked.add(match)
+                        if (aiHold != null) aiHoldById[match.id] = aiHold
+                    }
+                    val partnerId = findBilateralPartnerId(match.id)
+                    if (partnerId != null && seenIds.add(partnerId)) {
+                        byId[partnerId]?.let { partner ->
+                            picked.add(partner)
+                            if (aiHold != null) aiHoldById[partner.id] = aiHold
+                        }
+                    }
+                }
+            }
+
+            // Backwards-compatible fallback: "stretch_ids": ["id1", "id2", ...]
+            if (picked.isEmpty()) {
+                val idsArray = obj.optJSONArray("stretch_ids")
+                if (idsArray != null) {
+                    for (i in 0 until idsArray.length()) {
+                        val id = idsArray.optString(i).trim()
+                        val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
+                        if (seenIds.add(match.id)) {
+                            picked.add(match)
+                        }
+                        val partnerId = findBilateralPartnerId(match.id)
+                        if (partnerId != null && seenIds.add(partnerId)) {
+                            byId[partnerId]?.let { picked.add(it) }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Salvage complete {"id":"...","hold":45} entries if Gemini Nano truncated at 256 output tokens
+            val itemRegex = Regex(""""id"\s*:\s*"([a-z0-9_]+)"[^}]*?"hold"\s*:\s*(\d{2,3})""", RegexOption.IGNORE_CASE)
+            itemRegex.findAll(rawJsonSlice).forEach { m ->
+                val id = m.groupValues[1].trim()
+                val aiHold = m.groupValues[2].toIntOrNull()?.takeIf { it in 15..180 }
+                val match = byId[id] ?: StretchLibrary.getById(id) ?: return@forEach
                 if (seenIds.add(match.id)) {
                     picked.add(match)
                     if (aiHold != null) aiHoldById[match.id] = aiHold
@@ -1203,22 +1409,6 @@ object HybridRoutineGenerator {
                         picked.add(partner)
                         if (aiHold != null) aiHoldById[partner.id] = aiHold
                     }
-                }
-            }
-        }
-
-        // Backwards-compatible fallback: "stretch_ids": ["id1", "id2", ...]
-        if (picked.isEmpty()) {
-            val idsArray = obj.optJSONArray("stretch_ids") ?: return null
-            for (i in 0 until idsArray.length()) {
-                val id = idsArray.optString(i).trim()
-                val match = byId[id] ?: StretchLibrary.getById(id) ?: continue
-                if (seenIds.add(match.id)) {
-                    picked.add(match)
-                }
-                val partnerId = findBilateralPartnerId(match.id)
-                if (partnerId != null && seenIds.add(partnerId)) {
-                    byId[partnerId]?.let { picked.add(it) }
                 }
             }
         }
@@ -1257,12 +1447,14 @@ object HybridRoutineGenerator {
             }
         }
 
-        val name = obj.optString("name").trim().ifBlank { "AI Custom Flow ($effectiveTargetMinutes min)" }.take(80)
-        val description = obj.optString("description").trim()
+        val salvagedName = Regex(""""name"\s*:\s*"([^"]+)"""").find(rawJsonSlice)?.groupValues?.getOrNull(1)
+        val name = (obj?.optString("name") ?: salvagedName).orEmpty().trim()
+            .ifBlank { "AI Custom Flow ($effectiveTargetMinutes min)" }.take(80)
+        val description = obj?.optString("description").orEmpty().trim()
             .ifBlank { "Personalized $effectiveTargetMinutes-minute mobility sequence." }
             .take(240)
         val topCategories = picked.map { it.category.title }.distinct().take(3).joinToString(", ")
-        val rationale = obj.optString("rationale").trim()
+        val rationale = obj?.optString("rationale").orEmpty().trim()
             .ifBlank { "Focused on $topCategories with balanced left/right symmetry for your ${effectiveTargetMinutes}-minute goal." }
             .take(200)
 
@@ -1277,7 +1469,7 @@ object HybridRoutineGenerator {
             "$modelName • Cloud • ~${actualMin} min ($latencySec)"
         }
         modelThinking.add(engineSummary)
-        val thinkingArr = obj.optJSONArray("thinking")
+        val thinkingArr = obj?.optJSONArray("thinking")
         if (streamedBullets.isNotEmpty()) {
             modelThinking.addAll(streamedBullets)
         } else if (thinkingArr != null && thinkingArr.length() > 0) {
