@@ -46,6 +46,7 @@ enum class PosturePreference(val label: String) {
 enum class AiEnginePreference(val label: String) {
     AUTO("Auto"),
     ON_DEVICE("On-Device TPU"),
+    QWEN_1_5B("Qwen 1.5B"),
     CLOUD("Cloud Gemini")
 }
 
@@ -53,6 +54,10 @@ enum class InferenceTier(val badgeLabel: String, val detailLabel: String) {
     ON_DEVICE_NPU(
         badgeLabel = "On-Device NPU",
         detailLabel = "Generated privately on your device NPU/TPU (Gemini Nano)"
+    ),
+    LOCAL_QWEN(
+        badgeLabel = "Qwen 1.5B (Offline)",
+        detailLabel = "Generated privately offline via LiteRT-LM (Qwen 2.5 1.5B)"
     ),
     CLOUD_GEMINI(
         badgeLabel = "Cloud Gemini",
@@ -107,6 +112,7 @@ object HybridRoutineGenerator {
     private const val TERTIARY_CLOUD_MODEL = "gemini-flash-latest"
     private const val CLOUD_AI_DEADLINE_MS = 18_000L
     private const val ON_DEVICE_AI_DEADLINE_MS = 28_000L
+    private const val LOCAL_QWEN_DEADLINE_MS = 60_000L
     private const val JSON_DELIMITER = "---JSON---"
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -549,13 +555,73 @@ object HybridRoutineGenerator {
         )
 
         val onDeviceReady = cachedOnDeviceAvailable ?: false
+        val qwenReady = LocalQwenModelManager.isModelReady(context)
         val isOnline = hasValidatedInternet(context)
 
         var fallbackReason = "AI did not respond in time — switched to Instant Smart Flow"
         val totalStartMs = System.currentTimeMillis()
 
+        // Tier 1b: Downloaded Offline Qwen 2.5 1.5B via LiteRT-LM (when explicitly selected, or in AUTO if Nano unavailable)
+        val tryQwen = qwenReady && (enginePreference == AiEnginePreference.QWEN_1_5B || (enginePreference == AiEnginePreference.AUTO && !onDeviceReady && !isOnline))
+        if (tryQwen) {
+            val startedMs = System.currentTimeMillis()
+            val qwenPrompt = buildCompactPrompt(
+                userGoal = cleanPrompt,
+                defaultChipMinutes = targetMinutes,
+                posturePreference = resolvedPosture,
+                fullCatalog = fullCatalogForAi,
+                hubById = hubById
+            )
+            val deferred = backgroundScope.async {
+                runCatching {
+                    val (rawText, backendLabel) = LocalQwenModelManager.generateStream(
+                        context = context,
+                        prompt = qwenPrompt,
+                        onTextChunk = { fullSoFar ->
+                            val live = extractLiveStreamedThoughts(fullSoFar)
+                            if (live.isNotBlank()) onStreamingThought(live)
+                        }
+                    )
+                    val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                    Log.i(TAG, "Offline Qwen 1.5B ($backendLabel) streamed in ${elapsedMs}ms (${rawText.length} chars)")
+                    parseModelResponseToPlan(
+                        rawText = rawText,
+                        inferenceTier = InferenceTier.LOCAL_QWEN,
+                        targetMinutes = resolvedMinutes,
+                        allLibrary = allLibrary,
+                        context = context,
+                        hardwareAccelerator = backendLabel,
+                        modelName = LocalQwenModelManager.MODEL_DISPLAY_NAME,
+                        latencyMs = elapsedMs,
+                        candidateCount = fullCatalogForAi.size,
+                        fallbackCandidates = fullRankedPool
+                    )
+                }.onFailure { t ->
+                    Log.w(TAG, "Offline Qwen 1.5B failed (${t.javaClass.simpleName}): ${t.message}", t)
+                    fallbackReason = "Qwen 1.5B could not finish — switched to Instant Smart Flow"
+                }.getOrNull()
+            }
+            val qwenPlan = withTimeoutOrNull(LOCAL_QWEN_DEADLINE_MS) { deferred.await() }
+            if (qwenPlan != null) return@withContext qwenPlan
+            deferred.cancel()
+            if (enginePreference == AiEnginePreference.QWEN_1_5B) {
+                val elapsedMs = (System.currentTimeMillis() - totalStartMs).coerceAtLeast(1L)
+                return@withContext generateLocalSmartFlowRoutine(
+                    prompt = cleanPrompt,
+                    targetMinutes = resolvedMinutes,
+                    posturePreference = resolvedPosture,
+                    candidates = fullRankedPool,
+                    allLibrary = allLibrary,
+                    context = context,
+                    hardwareAccelerator = hwName,
+                    latencyMs = elapsedMs,
+                    fallbackReason = fallbackReason
+                )
+            }
+        }
+
         // Tier 1: On-Device Gemini Nano with live streaming Thinking
-        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD
+        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD && enginePreference != AiEnginePreference.QWEN_1_5B
         if (tryOnDevice) {
             val startedMs = System.currentTimeMillis()
             val nanoPrompt = buildNanoPrompt(
@@ -607,6 +673,8 @@ object HybridRoutineGenerator {
         // Tier 2: Cloud Gemini with live streaming Thinking
         if (enginePreference == AiEnginePreference.ON_DEVICE) {
             fallbackReason = "On-Device TPU did not finish in time — switched to Instant Smart Flow"
+        } else if (enginePreference == AiEnginePreference.QWEN_1_5B) {
+            fallbackReason = "Download Qwen 1.5B first — switched to Instant Smart Flow"
         } else if (!isOnline) {
             fallbackReason = "Offline — built instantly with Smart Flow"
         } else {
@@ -701,9 +769,56 @@ object HybridRoutineGenerator {
         val currentMinutes = (currentPlan.totalDurationSeconds / 60).coerceIn(3, 60)
         val targetMinutes = extractTargetMinutes(cleanEdit, currentMinutes)
         val onDeviceReady = cachedOnDeviceAvailable ?: false
+        val qwenReady = LocalQwenModelManager.isModelReady(context)
+
+        // Tier 1b: Offline Qwen 2.5 1.5B multi-turn refinement (no 256-token output cap!)
+        if (enginePreference == AiEnginePreference.QWEN_1_5B && qwenReady) {
+            val refinePrompt = buildCloudRefinementPrompt(
+                currentPlan = currentPlan,
+                editInstruction = cleanEdit,
+                chatHistory = chatHistory,
+                posturePreference = posturePreference,
+                fullCatalog = fullCatalogForAi,
+                hubById = hubById
+            )
+            val startedMs = System.currentTimeMillis()
+            val deferred = backgroundScope.async {
+                runCatching {
+                    val (rawText, backendLabel) = LocalQwenModelManager.generateStream(
+                        context = context,
+                        prompt = refinePrompt,
+                        onTextChunk = { fullSoFar ->
+                            val live = extractLiveStreamedThoughts(fullSoFar)
+                            if (live.isNotBlank()) onStreamingThought(live)
+                        }
+                    )
+                    val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                    Log.i(TAG, "Offline Qwen 1.5B refined routine in ${elapsedMs}ms (${rawText.length} chars)")
+                    parseRefinementOrFullPlan(
+                        rawText = rawText,
+                        currentPlan = currentPlan,
+                        inferenceTier = InferenceTier.LOCAL_QWEN,
+                        targetMinutes = targetMinutes,
+                        allLibrary = allLibrary,
+                        context = context,
+                        hardwareAccelerator = backendLabel,
+                        modelName = LocalQwenModelManager.MODEL_DISPLAY_NAME,
+                        latencyMs = elapsedMs,
+                        candidateCount = fullCatalogForAi.size,
+                        fallbackCandidates = fullRankedPool
+                    )
+                }.onFailure { t ->
+                    Log.w(TAG, "Offline Qwen 1.5B refine failed (${t.javaClass.simpleName}): ${t.message}")
+                }.getOrNull()
+            }
+            val qwenResult = withTimeoutOrNull(LOCAL_QWEN_DEADLINE_MS) { deferred.await() }
+            if (qwenResult != null) return@withContext qwenResult
+            deferred.cancel()
+            return@withContext null
+        }
 
         // Tier 1: On-Device TPU refinement (runs offline when available and not forced to Cloud)
-        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD
+        val tryOnDevice = onDeviceReady && enginePreference != AiEnginePreference.CLOUD && enginePreference != AiEnginePreference.QWEN_1_5B
         if (tryOnDevice) {
             val nanoRefinePrompt = buildNanoRefinementPrompt(
                 currentPlan = currentPlan,
@@ -1463,10 +1578,10 @@ object HybridRoutineGenerator {
 
         val modelThinking = mutableListOf<String>()
         val latencySec = String.format(java.util.Locale.US, "%.1fs", latencyMs / 1000.0)
-        val engineSummary = if (inferenceTier == InferenceTier.ON_DEVICE_NPU) {
-            "$modelName • $hardwareAccelerator • ~${actualMin} min ($latencySec)"
-        } else {
-            "$modelName • Cloud • ~${actualMin} min ($latencySec)"
+        val engineSummary = when (inferenceTier) {
+            InferenceTier.ON_DEVICE_NPU -> "$modelName • $hardwareAccelerator • ~${actualMin} min ($latencySec)"
+            InferenceTier.LOCAL_QWEN -> "$modelName • $hardwareAccelerator (Offline) • ~${actualMin} min ($latencySec)"
+            else -> "$modelName • Cloud • ~${actualMin} min ($latencySec)"
         }
         modelThinking.add(engineSummary)
         val thinkingArr = obj?.optJSONArray("thinking")

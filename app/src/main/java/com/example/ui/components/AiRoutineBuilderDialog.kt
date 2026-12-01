@@ -22,6 +22,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.Refresh
@@ -32,6 +34,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.example.ai.AiEnginePreference
 import com.example.ai.GeneratedRoutinePlan
 import com.example.ai.InferenceTier
+import com.example.ai.LocalQwenState
 import com.example.ai.OnDeviceCapability
 import com.example.ai.PosturePreference
 import com.example.ui.AiRoutineBuilderState
@@ -61,6 +65,10 @@ import com.example.ui.AiRoutineBuilderState
 fun AiRoutineBuilderDialog(
     state: AiRoutineBuilderState,
     capability: OnDeviceCapability,
+    qwenState: LocalQwenState = LocalQwenState.NotDownloaded,
+    onDownloadQwen: () -> Unit = {},
+    onCancelQwenDownload: () -> Unit = {},
+    onDeleteQwen: () -> Unit = {},
     onGenerate: (prompt: String, targetMinutes: Int, posture: PosturePreference, engine: AiEnginePreference) -> Unit,
     onRefine: (editInstruction: String, posture: PosturePreference, engine: AiEnginePreference) -> Unit = { _, _, _ -> },
     onSavePlan: (GeneratedRoutinePlan) -> Unit,
@@ -163,10 +171,14 @@ fun AiRoutineBuilderDialog(
                             )
                             Text(
                                 text = when {
+                                    state.isRefining && enginePreference == AiEnginePreference.QWEN_1_5B ->
+                                        "Refining routine with Qwen 2.5 1.5B (Offline)..."
                                     state.isRefining && capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
                                         "Refining routine on ${capability.hardwareAccelerator}..."
                                     state.isRefining ->
                                         "Refining routine with Cloud Gemini..."
+                                    enginePreference == AiEnginePreference.QWEN_1_5B ->
+                                        "Thinking with Qwen 2.5 1.5B (Offline LiteRT-LM)..."
                                     enginePreference == AiEnginePreference.CLOUD ->
                                         "Thinking with Cloud Gemini 3.5 Flash-Lite..."
                                     capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
@@ -367,10 +379,13 @@ fun AiRoutineBuilderDialog(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val refineEngineLabel = if (capability.isAvailable && enginePreference != AiEnginePreference.CLOUD) {
-                                        "Refine with On-Device TPU"
-                                    } else {
-                                        "Refine with Cloud AI"
+                                    val refineEngineLabel = when {
+                                        enginePreference == AiEnginePreference.QWEN_1_5B && qwenState is LocalQwenState.Ready ->
+                                            "Refine with Qwen 1.5B (Offline)"
+                                        capability.isAvailable && enginePreference != AiEnginePreference.CLOUD ->
+                                            "Refine with On-Device TPU"
+                                        else ->
+                                            "Refine with Cloud AI"
                                     }
                                     Text(
                                         text = refineEngineLabel,
@@ -591,6 +606,107 @@ fun AiRoutineBuilderDialog(
                                 )
                             }
                         }
+
+                        // On-demand Qwen 2.5 1.5B background downloader card (shown when Qwen selected or actively downloading/ready)
+                        if (enginePreference == AiEnginePreference.QWEN_1_5B || qwenState is LocalQwenState.Downloading) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    when (qwenState) {
+                                        is LocalQwenState.NotDownloaded -> {
+                                            Text(
+                                                text = "Qwen 2.5 1.5B (Offline LiteRT-LM • 1.5 GB)",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Downloads in the background (no login). Runs 100% offline with no 256-token output cap.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Button(
+                                                onClick = onDownloadQwen,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("Download Qwen 1.5B (1.5 GB)", fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                        is LocalQwenState.Downloading -> {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "Downloading Qwen 1.5B… ${qwenState.progressPct}% (${qwenState.downloadedMb}/${qwenState.totalMb} MB)",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                TextButton(onClick = onCancelQwenDownload) {
+                                                    Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { (qwenState.progressPct / 100f).coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                        is LocalQwenState.Ready -> {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "Qwen 2.5 1.5B Ready (${qwenState.sizeMb} MB)",
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Text(
+                                                        text = "100% offline • ${qwenState.activeBackend}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                IconButton(onClick = onDeleteQwen) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Delete,
+                                                        contentDescription = "Delete Qwen 1.5B",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        is LocalQwenState.Error -> {
+                                            Text(
+                                                text = qwenState.message,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                            OutlinedButton(
+                                                onClick = onDownloadQwen,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("Resume Download")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -669,11 +785,13 @@ fun AiRoutineBuilderDialog(
 private fun InferenceTierBadge(tier: InferenceTier, hardwareName: String = "") {
     val icon = when (tier) {
         InferenceTier.ON_DEVICE_NPU -> Icons.Default.Memory
+        InferenceTier.LOCAL_QWEN -> Icons.Default.Memory
         InferenceTier.CLOUD_GEMINI -> Icons.Default.Cloud
         InferenceTier.LOCAL_SMART_FLOW -> Icons.Default.OfflineBolt
     }
     val label = when (tier) {
         InferenceTier.ON_DEVICE_NPU -> if (hardwareName.isNotBlank()) "Using $hardwareName" else tier.badgeLabel
+        InferenceTier.LOCAL_QWEN -> if (hardwareName.isNotBlank()) "Qwen 1.5B • $hardwareName" else tier.badgeLabel
         InferenceTier.CLOUD_GEMINI -> tier.badgeLabel
         InferenceTier.LOCAL_SMART_FLOW -> tier.badgeLabel
     }

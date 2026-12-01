@@ -79,6 +79,7 @@ fun RoutineScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val aiRoutineState by viewModel.aiRoutineBuilderState.collectAsState()
     val onDeviceAiCapability by viewModel.onDeviceAiCapability.collectAsState()
+    val localQwenState by viewModel.localQwenState.collectAsState()
 
     var showCreateRoutineDialog by remember { mutableStateOf(false) }
     var showAiRoutineDialog by remember { mutableStateOf(false) }
@@ -434,6 +435,10 @@ fun RoutineScreen(
         AiRoutineBuilderDialog(
             state = aiRoutineState,
             capability = onDeviceAiCapability,
+            qwenState = localQwenState,
+            onDownloadQwen = { viewModel.startQwenModelDownload() },
+            onCancelQwenDownload = { viewModel.cancelQwenModelDownload() },
+            onDeleteQwen = { viewModel.deleteQwenModel() },
             onGenerate = { prompt, targetMinutes, posture, engine ->
                 viewModel.generateAiRoutine(prompt, targetMinutes, posture, engine)
             },

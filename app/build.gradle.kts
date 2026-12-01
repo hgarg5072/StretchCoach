@@ -140,6 +140,7 @@ dependencies {
   implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
   implementation(libs.firebase.ai.ondevice)
+  implementation(libs.litertlm.android)
   // Use Firestore:
   implementation(libs.firebase.firestore)
 

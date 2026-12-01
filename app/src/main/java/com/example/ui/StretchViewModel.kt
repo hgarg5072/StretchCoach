@@ -121,6 +121,9 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
     private val _onDeviceAiCapability = MutableStateFlow(com.example.ai.OnDeviceCapability())
     val onDeviceAiCapability: StateFlow<com.example.ai.OnDeviceCapability> = _onDeviceAiCapability.asStateFlow()
 
+    val localQwenState: StateFlow<com.example.ai.LocalQwenState> =
+        com.example.ai.LocalQwenModelManager.state
+
     private val _aiRoutineBuilderState = MutableStateFlow<AiRoutineBuilderState>(AiRoutineBuilderState.Idle)
     val aiRoutineBuilderState: StateFlow<AiRoutineBuilderState> = _aiRoutineBuilderState.asStateFlow()
 
@@ -294,7 +297,12 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
-            com.example.ai.HybridRoutineGenerator.checkOnDeviceCapability()
+            val cap = com.example.ai.HybridRoutineGenerator.checkOnDeviceCapability()
+            com.example.ai.LocalQwenModelManager.refreshState(getApplication())
+            com.example.ai.LocalQwenModelManager.maybeAutoDownloadOnFirstOpen(
+                context = getApplication(),
+                hasAiCoreNano = cap.isAvailable || cap.isDownloadable
+            )
         }
         viewModelScope.launch {
             userSettings.collect { settings ->
@@ -506,6 +514,20 @@ class StretchViewModel(application: Application) : AndroidViewModel(application)
 
     fun resetAiRoutineBuilder() {
         _aiRoutineBuilderState.value = AiRoutineBuilderState.Idle
+    }
+
+    fun startQwenModelDownload() {
+        com.example.ai.LocalQwenModelManager.startBackgroundDownload(getApplication())
+    }
+
+    fun cancelQwenModelDownload() {
+        com.example.ai.LocalQwenModelManager.cancelDownload(getApplication())
+    }
+
+    fun deleteQwenModel() {
+        viewModelScope.launch {
+            com.example.ai.LocalQwenModelManager.deleteModel(getApplication())
+        }
     }
 
     fun duplicateRoutine(sourceRoutineId: Long, newName: String, newDescription: String = "") {
